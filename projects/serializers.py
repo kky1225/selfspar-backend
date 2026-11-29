@@ -1,6 +1,8 @@
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 
+from scans.verdicts import project_verdicts, verdict_summary
+
 from .models import Project, Target, TestAccount
 from .validators import (
     TOKEN_LOCATIONS,
@@ -21,10 +23,13 @@ class ProjectSerializer(serializers.ModelSerializer):
     target_count = serializers.IntegerField(read_only=True, default=0)
     # 글자 목록만 받는다. 빈 칸은 받아 두었다가 validate_stack에서 버린다.
     stack = serializers.ListField(child=serializers.CharField(allow_blank=True), required=False)
+    # 환경 단계마다 판정 결과만. 예: {"local": "blocked", "staging": "unused", "prod": "no_targets"}
+    # 저장하지 않고 조회할 때 계산한다(scans/verdicts.py).
+    verdicts = serializers.SerializerMethodField()
 
     class Meta:
         model = Project
-        fields = ['id', 'name', 'description', 'stack', 'target_count', 'created_at']
+        fields = ['id', 'name', 'description', 'stack', 'target_count', 'verdicts', 'created_at']
         # 검사 규칙(필수, 100자 이하, 중복 금지)은 모델에서 가져오고, 문구만 바꾼다.
         extra_kwargs = {
             'name': {
@@ -40,6 +45,13 @@ class ProjectSerializer(serializers.ModelSerializer):
                 ],
             },
         }
+
+    def get_verdicts(self, project):
+        # 목록 조회는 view가 모든 프로젝트의 판정을 한 번에 계산해 context로 넘긴다(프로젝트마다 쿼리가 늘지 않게).
+        summaries = self.context.get('verdicts')
+        if summaries is not None:
+            return summaries[project.pk]
+        return verdict_summary(project)
 
     def validate_stack(self, value):
         # 앞뒤 공백은 CharField가 이미 지웠다. 빈 칸을 버리고, 대소문자만 다른 중복은 처음 것만 남긴다.
@@ -140,10 +152,15 @@ class TargetSerializer(serializers.ModelSerializer):
 class ProjectDetailSerializer(serializers.ModelSerializer):
     # 프로젝트에 속한 대상 목록. 모델의 related_name='targets'로 가져온다.
     targets = TargetSerializer(many=True, read_only=True)
+    # 환경 단계마다 판정, 불가 이유, 경고, 칸별 최신 결과
+    verdicts = serializers.SerializerMethodField()
 
     class Meta:
         model = Project
-        fields = ['id', 'name', 'description', 'stack', 'targets', 'created_at']
+        fields = ['id', 'name', 'description', 'stack', 'targets', 'verdicts', 'created_at']
+
+    def get_verdicts(self, project):
+        return project_verdicts(project)
 
 
 class TestAccountSerializer(serializers.ModelSerializer):

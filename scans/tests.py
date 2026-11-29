@@ -28,7 +28,7 @@ from .modules import MODULES_BY_KEY
 from .modules.base import Cancelled, FindingData, ModuleResult, ScanError, ScanModule, never_cancelled
 from .modules.dependencies import DependenciesModule
 from .modules.secrets import SecretsModule
-from . import tasks
+from . import tasks, verdicts
 from .tasks import run_scan
 
 
@@ -1453,3 +1453,205 @@ class DependenciesModuleIntegrationTests(TestCase):
 
         self.assertIn('package-lock.json:lodash:4.17.20:CVE-2021-23337', [f.fingerprint for f in result.findings])
         self.assertRegex(result.tool_version, r'^\d+\.\d+\.\d+ \(DB \d{4}-\d{2}-\d{2}\)$')
+
+
+class VerdictTests(TestCase):
+    """환경 단계별 판정 계산(scans/verdicts.py)"""
+
+    def setUp(self):
+        self.project = Project.objects.create(name='karaoke')
+        self.local = make_target(self.project, '로컬')
+        self.now = timezone.now()
+
+    # run이라는 이름은 unittest가 테스트를 실행하는 메서드(TestCase.run)라서 쓰면 안 된다.
+    def make_run(self, module, status=ModuleRun.Status.PASSED, days_ago=1, target=None):
+        """그 칸을 days_ago일 전에 끝낸 점검 결과 하나를 만든다."""
+        scan = Scan.objects.create(project=self.project, status=Scan.Status.DONE)
+        finished = self.now - timedelta(days=days_ago)
+        return ModuleRun.objects.create(
+            scan=scan, target=target or self.local, module=module, status=status, started_at=finished, finished_at=finished,
+        )
+
+    def pass_all(self, target=None, days_ago=1):
+        self.make_run('secrets', target=target, days_ago=days_ago)
+        self.make_run('dependencies', target=target, days_ago=days_ago)
+
+    def finding(self, severity, status=Finding.Status.OPEN, module='dependencies', target=None, fingerprint=None):
+        until = timezone.localdate() + timedelta(days=5) if status == Finding.Status.RISK_ACCEPTED else None
+        return Finding.objects.create(
+            target=target or self.local, module=module, fingerprint=fingerprint or f'{severity}-{status}-{module}',
+            rule_id='r', title='t', severity=severity, location='a:1', status=status, accepted_until=until,
+        )
+
+    def verdict(self, stage='local'):
+        return {item['environment']: item for item in verdicts.project_verdicts(self.project, self.now)}[stage]
+
+    def test_모든_칸이_7일_안에_통과하면_통과이고_없는_단계는_따로_표시한다(self):
+        self.pass_all()
+
+        result = {item['environment']: item for item in verdicts.project_verdicts(self.project, self.now)}
+
+        self.assertEqual((result['local']['status'], result['local']['status_label']), ('passed', '통과'))
+        self.assertEqual(result['local']['reasons'], [])
+        self.assertEqual([cell['module'] for cell in result['local']['cells']], ['secrets', 'dependencies'])
+        self.assertEqual((result['staging']['status'], result['staging']['status_label']), ('unused', '사용 안 함'))
+        self.assertEqual((result['prod']['status'], result['prod']['status_label']), ('no_targets', '대상 없음'))
+
+    def test_점검하지_않은_칸이_있으면_불가다(self):
+        self.make_run('secrets')
+
+        verdict = self.verdict()
+
+        self.assertEqual(verdict['status'], 'blocked')
+        self.assertEqual(verdict['reasons'], ['점검하지 않은 칸 1개: 로컬 · 의존성 취약점'])
+        [_, dependencies] = verdict['cells']
+        self.assertEqual((dependencies['status'], dependencies['status_label'], dependencies['scan_id']), ('none', '점검 안 함', None))
+
+    def test_최신_결과가_실패면_불가이고_다시_통과하면_통과다(self):
+        self.make_run('secrets')
+        self.make_run('dependencies', days_ago=3)
+        self.make_run('dependencies', ModuleRun.Status.FAILED, days_ago=2)
+
+        self.assertEqual(self.verdict()['reasons'], ['실패한 칸 1개: 로컬 · 의존성 취약점'])
+
+        again = self.make_run('dependencies', days_ago=1)
+        verdict = self.verdict()
+        self.assertEqual(verdict['status'], 'passed')
+        self.assertEqual(verdict['cells'][1]['run_id'], again.pk)
+
+    def test_취소된_칸은_결과로_치지_않는다(self):
+        self.make_run('secrets')
+        passed = self.make_run('dependencies', days_ago=3)
+        self.make_run('dependencies', ModuleRun.Status.CANCELLED, days_ago=1)
+
+        verdict = self.verdict()
+
+        self.assertEqual(verdict['status'], 'passed')
+        self.assertEqual(verdict['cells'][1]['run_id'], passed.pk)
+
+    def test_취소된_결과만_있으면_점검하지_않은_칸이다(self):
+        self.make_run('secrets')
+        self.make_run('dependencies', ModuleRun.Status.CANCELLED)
+
+        self.assertEqual(self.verdict()['reasons'], ['점검하지 않은 칸 1개: 로컬 · 의존성 취약점'])
+
+    def test_진행_중인_칸은_결과로_치지_않는다(self):
+        self.pass_all(days_ago=2)
+        scan = Scan.objects.create(project=self.project, status=Scan.Status.RUNNING)
+        ModuleRun.objects.create(scan=scan, target=self.local, module='secrets', status=ModuleRun.Status.RUNNING, started_at=self.now)
+
+        verdict = self.verdict()
+
+        self.assertEqual(verdict['status'], 'passed')
+        self.assertEqual(verdict['cells'][0]['status'], 'passed')
+
+    def test_딱_7일_된_결과는_아직_유효하다(self):
+        self.pass_all(days_ago=7)
+
+        self.assertEqual(self.verdict()['status'], 'passed')
+
+    def test_칸이_끝난_시각을_다른_API와_같은_형식으로_보낸다(self):
+        self.pass_all()
+
+        finished_at = self.verdict()['cells'][0]['finished_at']
+
+        # 설정한 시간대(Asia/Seoul)로 바꾼 ISO 형식이다.
+        self.assertTrue(finished_at.endswith('+09:00'), finished_at)
+
+    def test_이_단계의_칸이_아닌_모듈의_발견은_세지_않는다(self):
+        self.pass_all()
+        self.finding(Finding.Severity.CRITICAL, module='없어진_모듈')
+
+        self.assertEqual(self.verdict()['status'], 'passed')
+
+    def test_결과가_7일_지나면_불가다(self):
+        self.make_run('secrets', days_ago=8)
+        self.make_run('dependencies', days_ago=6)
+
+        verdict = self.verdict()
+
+        self.assertEqual(verdict['reasons'], ['결과가 7일 지난 칸 1개: 로컬 · 시크릿 유출'])
+        self.assertEqual([cell['stale'] for cell in verdict['cells']], [True, False])
+
+    def test_보통_이상_미해결_발견이_있으면_불가다(self):
+        self.pass_all()
+        self.finding(Finding.Severity.CRITICAL, module='secrets')
+        self.finding(Finding.Severity.MEDIUM)
+
+        self.assertEqual(self.verdict()['reasons'], ['미해결 발견 2건 (치명 1, 보통 1)'])
+
+    def test_오탐_위험_수용_해결됨은_막지_않는다(self):
+        self.pass_all()
+        self.finding(Finding.Severity.CRITICAL, Finding.Status.FALSE_POSITIVE)
+        self.finding(Finding.Severity.MEDIUM, Finding.Status.RISK_ACCEPTED)
+        self.finding(Finding.Severity.HIGH, Finding.Status.FIXED)
+
+        self.assertEqual(self.verdict()['status'], 'passed')
+
+    def test_낮음과_정보_미해결은_경고만_보여_준다(self):
+        self.pass_all()
+        self.finding(Finding.Severity.LOW)
+        self.finding(Finding.Severity.INFO)
+
+        verdict = self.verdict()
+
+        self.assertEqual(verdict['status'], 'passed')
+        self.assertEqual(verdict['warnings'], ['참고: 낮음·정보 미해결 발견 2건은 배포를 막지 않습니다.'])
+
+    def test_다른_단계_대상의_발견은_그_단계에만_센다(self):
+        prod = make_target(self.project, '운영 저장소')
+        Target.objects.filter(pk=prod.pk).update(environment=Target.Environment.PROD)
+        self.pass_all()
+        self.pass_all(target=prod)
+        self.finding(Finding.Severity.HIGH, target=prod)
+
+        self.assertEqual(self.verdict('local')['status'], 'passed')
+        self.assertEqual(self.verdict('prod')['reasons'], ['미해결 발견 1건 (높음 1)'])
+
+    def test_대상은_있는데_점검할_모듈이_없으면_불가다(self):
+        self.pass_all()
+        make_target(self.project, '운영 API', kind='api')
+        Target.objects.filter(name='운영 API').update(environment=Target.Environment.PROD)
+
+        verdict = self.verdict('prod')
+
+        self.assertEqual(verdict['status'], 'blocked')
+        self.assertEqual(verdict['reasons'], ['이 단계에서 점검할 수 있는 모듈이 없습니다.'])
+        self.assertEqual(verdict['cells'], [])
+
+    def test_앞_단계가_통과하지_못하면_다음_단계도_불가다(self):
+        prod = make_target(self.project, '운영 저장소')
+        Target.objects.filter(pk=prod.pk).update(environment=Target.Environment.PROD)
+        self.make_run('secrets')
+        self.pass_all(target=prod)
+
+        # 스테이징을 쓰지 않으면 운영의 앞 단계는 로컬이다.
+        self.assertEqual(self.verdict('prod')['reasons'], ['앞 단계(로컬)가 통과하지 못했습니다.'])
+
+        staging = make_target(self.project, '스테이징 저장소')
+        Target.objects.filter(pk=staging.pk).update(environment=Target.Environment.STAGING)
+        self.make_run('dependencies')
+        self.make_run('secrets', target=staging)
+
+        # 로컬은 통과, 스테이징은 의존성 칸을 안 돌려 불가. 운영은 스테이징을 본다.
+        self.assertEqual(self.verdict('local')['status'], 'passed')
+        self.assertEqual(self.verdict('prod')['reasons'], ['앞 단계(스테이징)가 통과하지 못했습니다.'])
+
+    def test_다른_프로젝트의_결과와_발견은_섞지_않는다(self):
+        self.pass_all()
+        other = Project.objects.create(name='investfeed')
+        other_target = make_target(other)
+        scan = Scan.objects.create(project=other, status=Scan.Status.DONE)
+        ModuleRun.objects.create(
+            scan=scan, target=other_target, module='secrets', status=ModuleRun.Status.FAILED, finished_at=self.now,
+        )
+        self.finding(Finding.Severity.CRITICAL, target=other_target)
+
+        self.assertEqual(self.verdict()['status'], 'passed')
+
+    def test_목록용_요약은_단계별_결과만_담는다(self):
+        self.pass_all()
+
+        self.assertEqual(
+            verdicts.verdict_summary(self.project, self.now), {'local': 'passed', 'staging': 'unused', 'prod': 'no_targets'},
+        )

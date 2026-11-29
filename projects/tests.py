@@ -1,6 +1,8 @@
 from cryptography.fernet import Fernet, InvalidToken
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import Client, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from . import crypto
@@ -36,6 +38,26 @@ class ProjectListApiTests(TestCase):
         self.assertEqual(item['stack'], ['Spring Boot', 'Kotlin'])
         self.assertEqual(item['target_count'], 1)
         self.assertIn('created_at', item)
+        # 운영 API 대상은 맞는 모듈이 없어 불가, 로컬은 대상이 없다.
+        self.assertEqual(item['verdicts'], {'local': 'no_targets', 'staging': 'unused', 'prod': 'blocked'})
+
+    def test_프로젝트가_늘어도_판정_때문에_쿼리가_늘지_않는다(self):
+        self.client.force_login(self.user)
+
+        def add_project(name):
+            project = Project.objects.create(name=name)
+            Target.objects.create(project=project, name='로컬', kind='repo', environment='local', config={'path': '/repo'})
+
+        add_project('하나')
+        with CaptureQueriesContext(connection) as one:
+            self.client.get(self.url)
+        add_project('둘')
+        add_project('셋')
+        with CaptureQueriesContext(connection) as three:
+            response = self.client.get(self.url)
+
+        self.assertEqual(len(response.json()), 3)
+        self.assertEqual(len(three), len(one))
 
     def test_최근_등록한_프로젝트부터_돌려준다(self):
         self.client.force_login(self.user)
@@ -202,6 +224,10 @@ class ProjectDetailApiTests(TestCase):
         self.assertEqual(target['environment'], 'prod')
         self.assertEqual(target['environment_label'], '운영')
         self.assertEqual(target['config'], {'base_url': 'https://api.example.com', 'token_location': 'header'})
+        self.assertEqual([verdict['environment'] for verdict in data['verdicts']], ['local', 'staging', 'prod'])
+        prod = data['verdicts'][2]
+        self.assertEqual((prod['status'], prod['status_label']), ('blocked', '불가'))
+        self.assertEqual(prod['reasons'], ['이 단계에서 점검할 수 있는 모듈이 없습니다.'])
 
     def test_대상은_먼저_등록한_것부터_돌려준다(self):
         Target.objects.create(project=self.project, name='먼저', kind='repo', environment='local')

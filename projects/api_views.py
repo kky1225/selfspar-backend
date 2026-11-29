@@ -4,6 +4,8 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from scans.verdicts import verdict_summaries
+
 from .models import Project, Target, TestAccount
 from .serializers import ProjectDetailSerializer, ProjectSerializer, TargetSerializer, TestAccountSerializer
 
@@ -11,8 +13,11 @@ from .serializers import ProjectDetailSerializer, ProjectSerializer, TargetSeria
 class ProjectListCreateApi(APIView):
     def get(self, request):
         # 집계(GROUP BY)를 쓰면 모델의 기본 정렬이 적용되지 않아서 직접 적는다.
-        projects = Project.objects.annotate(target_count=Count('targets')).order_by('-created_at')
-        serializer = ProjectSerializer(projects, many=True)
+        # 판정에 쓰는 대상 목록과 점검 결과를 모든 프로젝트치 한 번에 읽는다. 프로젝트가 늘어도 쿼리 수가 그대로다.
+        projects = list(
+            Project.objects.annotate(target_count=Count('targets')).prefetch_related('targets').order_by('-created_at')
+        )
+        serializer = ProjectSerializer(projects, many=True, context={'verdicts': verdict_summaries(projects)})
         return Response(serializer.data)
 
     def post(self, request):
