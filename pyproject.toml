@@ -18,6 +18,8 @@ dependencies = [
     # 오래 걸리는 점검을 web 요청과 따로, worker에서 실행한다.
     # [redis]를 붙이면 Celery가 맞는 버전의 Redis 드라이버를 함께 고른다(Celery 공식 설치 방법).
     "celery[redis]>=5.7.0",
+    # 보안 헤더 점검에서 대상 주소에 요청을 보낸다.
+    "httpx>=0.28.1",
 ]
 
 [dependency-groups]

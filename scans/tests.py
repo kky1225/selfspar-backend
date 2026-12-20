@@ -1,6 +1,7 @@
 import json
 import os
 import secrets
+import ssl
 import string
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, IntegrityError, transaction
@@ -27,6 +29,7 @@ from .models import ModuleRun, Scan
 from .modules import MODULES_BY_KEY
 from .modules.base import Cancelled, FindingData, ModuleResult, ScanError, ScanModule, never_cancelled
 from .modules.dependencies import DependenciesModule
+from .modules.headers import HeadersModule, page_location
 from .modules.secrets import SecretsModule
 from . import tasks, verdicts
 from .tasks import run_scan
@@ -68,7 +71,7 @@ class ScanCreateApiTests(ScanApiTestCase):
         self.assertEqual(response.status_code, 201)
         scan = Scan.objects.get()
         self.assertEqual(scan.status, Scan.Status.QUEUED)
-        # 저장소 대상 × (시크릿, 의존성) 두 칸만 생긴다. API 대상에는 아직 해당하는 모듈이 없다.
+        # 저장소 대상 × (시크릿, 의존성) 두 칸만 생긴다. 보안 헤더는 로컬 API 대상에 해당하지 않는다.
         self.assertEqual(
             list(scan.runs.values_list('target', 'module')),
             [(self.repo.pk, 'secrets'), (self.repo.pk, 'dependencies')],
@@ -82,6 +85,7 @@ class ScanCreateApiTests(ScanApiTestCase):
             [
                 {'key': 'secrets', 'label': '시크릿 유출', 'kinds': ['repo']},
                 {'key': 'dependencies', 'label': '의존성 취약점', 'kinds': ['repo']},
+                {'key': 'headers', 'label': '보안 헤더', 'kinds': ['domain', 'api']},
             ],
         )
 
@@ -401,6 +405,17 @@ class ScanDetailApiTests(ScanApiTestCase):
         self.assertEqual(run['finding_count'], 2)
         # 서버 안의 파일 경로는 화면에 보낼 필요가 없다.
         self.assertNotIn('raw_output_path', run)
+
+    def test_대상마다_해당하는_모듈을_환경까지_따져서_보낸다(self):
+        prod_api = make_target(self.project, '운영 API', 'api')
+        Target.objects.filter(pk=prod_api.pk).update(environment=Target.Environment.PROD)
+        scan = Scan.objects.create(project=self.project)
+
+        response = self.client.get(reverse('api_scan_detail', args=[scan.pk]))
+
+        modules = {target['name']: target['modules'] for target in response.json()['targets']}
+        # 보안 헤더는 같은 API 대상이라도 로컬에는 해당하지 않는다.
+        self.assertEqual(modules, {'로컬': ['secrets', 'dependencies'], '관리자': [], '운영 API': ['headers']})
 
     def test_점검을_시작한_뒤에_등록한_대상은_빼고_보낸다(self):
         scan = Scan.objects.create(project=self.project)
@@ -1455,6 +1470,308 @@ class DependenciesModuleIntegrationTests(TestCase):
         self.assertRegex(result.tool_version, r'^\d+\.\d+\.\d+ \(DB \d{4}-\d{2}-\d{2}\)$')
 
 
+# 보안 헤더를 모두 갖춘 HTML 응답
+SAFE_HTML_HEADERS = [
+    ('content-type', 'text/html; charset=utf-8'),
+    ('content-security-policy', "default-src 'self'; frame-ancestors 'none'"),
+    ('x-content-type-options', 'nosniff'),
+    ('strict-transport-security', 'max-age=31536000; includeSubDomains'),
+]
+REDIRECT_TO_HTTPS = (301, [('location', 'https://example.com/')])
+
+
+def certificate_error():
+    """인증서가 만료된 서버에 접속했을 때 httpx가 내는 오류와 같은 모양. 원인(__cause__)에 ssl 오류가 이어져 있다."""
+    cause = ssl.SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed')
+    cause.verify_message = 'certificate has expired'
+    error = httpx.ConnectError('certificate verify failed')
+    error.__cause__ = cause
+    return error
+
+
+class HeadersModuleTests(TestCase):
+    """실제 네트워크 대신 httpx.MockTransport가 주소마다 정해 둔 응답을 돌려준다. 정하지 않은 주소는 접속이 거부된다."""
+
+    def setUp(self):
+        self.module = HeadersModule()
+        # 주소 → (상태 코드, 헤더 목록) 또는 일으킬 예외
+        self.routes = {}
+        self.requested = []
+        self.module.transport = httpx.MockTransport(self.handle)
+
+    def handle(self, request):
+        # 주소의 # 뒤는 서버로 보내지 않는다.
+        url = str(request.url.copy_with(fragment=None))
+        self.requested.append(url)
+        route = self.routes.get(url)
+        if route is None:
+            raise httpx.ConnectError('connection refused', request=request)
+        if isinstance(route, Exception):
+            raise route
+        status, headers = route
+        return httpx.Response(status, headers=headers, request=request)
+
+    def target(self, url='https://example.com/', kind='domain', environment='prod'):
+        key = 'url' if kind == 'domain' else 'base_url'
+        return Target(kind=kind, environment=environment, config={key: url})
+
+    def run_module(self, target=None):
+        return self.module.run(target or self.target(), never_cancelled)
+
+    def rules(self, result):
+        return {finding.fingerprint: finding.severity for finding in result.findings}
+
+    def test_스테이징_운영의_도메인_API_대상에만_해당한다(self):
+        for environment in ['staging', 'prod']:
+            for kind in ['domain', 'api']:
+                with self.subTest(environment=environment, kind=kind):
+                    self.assertTrue(self.module.applies_to(Target(kind=kind, environment=environment)))
+        # 로컬 개발 서버에는 배포 때 붙는 헤더·HTTPS가 없다.
+        self.assertFalse(self.module.applies_to(Target(kind='domain', environment='local')))
+        for kind in ['repo', 'apk', 'cloud']:
+            with self.subTest(kind=kind):
+                self.assertFalse(self.module.applies_to(Target(kind=kind, environment='prod')))
+
+    def test_보안_설정을_갖춘_페이지는_발견이_없다(self):
+        self.routes['https://example.com/'] = (200, SAFE_HTML_HEADERS)
+        self.routes['http://example.com/'] = REDIRECT_TO_HTTPS
+
+        result = self.run_module()
+
+        self.assertEqual(result.findings, [])
+        self.assertEqual(self.requested, ['https://example.com/', 'http://example.com/'])
+        self.assertIn('httpx', result.tool_version)
+        raw = json.loads(result.raw_output)
+        self.assertEqual([request['status'] for request in raw['requests']], [200, 301])
+
+    def test_헤더가_없는_HTML_페이지는_규칙마다_발견을_남긴다(self):
+        self.routes['https://example.com/'] = (200, [('content-type', 'text/html')])
+
+        result = self.run_module()
+
+        # http 포트가 닫혀 있으면 http로 들어올 길이 없어서 https 전환은 문제가 아니다.
+        self.assertEqual(self.rules(result), {
+            'csp-missing': 'medium',
+            'clickjacking-missing': 'medium',
+            'nosniff-missing': 'low',
+            'hsts-missing': 'low',
+        })
+        csp = result.findings[0]
+        self.assertEqual((csp.title, csp.location), ('CSP 헤더 없음', 'https://example.com/'))
+        self.assertEqual(csp.extra, {'url': 'https://www.zaproxy.org/docs/alerts/10038/'})
+
+    def test_X_Frame_Options나_frame_ancestors가_있으면_클릭재킹_발견이_없다(self):
+        cases = {
+            'X-Frame-Options': [('x-frame-options', 'SAMEORIGIN'), ('content-security-policy', "default-src 'self'")],
+            'frame-ancestors': [('content-security-policy', "frame-ancestors 'self'")],
+        }
+        for name, headers in cases.items():
+            with self.subTest(name):
+                self.routes['https://example.com/'] = (200, [('content-type', 'text/html'), *headers])
+
+                result = self.run_module()
+
+                self.assertNotIn('clickjacking-missing', self.rules(result))
+                self.assertNotIn('csp-missing', self.rules(result))
+
+    def test_API의_JSON_응답은_CSP와_클릭재킹을_보지_않고_캐시_저장을_본다(self):
+        target = self.target('https://api.example.com/', kind='api')
+        headers = [
+            ('content-type', 'application/json'),
+            ('x-content-type-options', 'nosniff'),
+            ('strict-transport-security', 'max-age=31536000'),
+        ]
+        self.routes['https://api.example.com/'] = (401, headers)
+
+        self.assertEqual(self.rules(self.run_module(target)), {'api-cache-allowed': 'info'})
+
+        self.routes['https://api.example.com/'] = (401, [*headers, ('cache-control', 'no-store')])
+        self.assertEqual(self.run_module(target).findings, [])
+
+    def test_배포한_서버가_http로만_응답하면_높음이다(self):
+        headers = [*SAFE_HTML_HEADERS[:3], ('set-cookie', 'sid=abc; HttpOnly; SameSite=Lax')]
+        self.routes['http://example.com/'] = (200, headers)
+
+        result = self.run_module(self.target('http://example.com/'))
+
+        # HSTS와 쿠키 Secure는 https 응답에만 의미가 있어서 따로 알리지 않는다.
+        self.assertEqual(self.rules(result), {'https-not-used': 'high'})
+        self.assertEqual(self.requested, ['http://example.com/'])
+
+    def test_http로_접속해도_https로_넘어가지_않으면_보통이다(self):
+        self.routes['https://example.com/'] = (200, SAFE_HTML_HEADERS)
+        self.routes['http://example.com/'] = (200, [('content-type', 'text/html')])
+
+        result = self.run_module()
+
+        self.assertEqual(self.rules(result), {'http-not-redirected': 'medium'})
+        self.assertEqual(result.findings[0].evidence, 'http://example.com/ → 200')
+
+    def test_http로_등록해도_https로_넘어가면_괜찮고_다시_확인하지_않는다(self):
+        self.routes['http://example.com/'] = REDIRECT_TO_HTTPS
+        self.routes['https://example.com/'] = (200, SAFE_HTML_HEADERS)
+
+        result = self.run_module(self.target('http://example.com/'))
+
+        self.assertEqual(result.findings, [])
+        self.assertEqual(self.requested, ['http://example.com/', 'https://example.com/'])
+
+    def test_쿠키_옵션이_없으면_쿠키마다_발견을_남기고_값은_저장하지_않는다(self):
+        self.routes['https://example.com/'] = (200, [
+            *SAFE_HTML_HEADERS,
+            ('set-cookie', 'sessionid=SESSION-VALUE-123; Path=/'),
+            ('set-cookie', 'theme=dark; Secure; HttpOnly; SameSite=Strict'),
+            # 지우는 쿠키는 보지 않는다.
+            ('set-cookie', 'old=; Max-Age=0'),
+            ('x-auth-token', 'TOKEN-VALUE-456'),
+        ])
+
+        result = self.run_module()
+
+        self.assertEqual(self.rules(result), {
+            'cookie-no-httponly:sessionid': 'low',
+            'cookie-no-secure:sessionid': 'low',
+            'cookie-no-samesite:sessionid': 'low',
+        })
+        self.assertEqual(result.findings[0].evidence, 'sessionid=***; Path=/')
+        self.assertEqual(result.findings[0].title, '쿠키에 HttpOnly 옵션 없음: sessionid')
+        for secret in ['SESSION-VALUE-123', 'TOKEN-VALUE-456']:
+            self.assertNotIn(secret, result.raw_output.decode())
+            self.assertFalse(any(secret in finding.evidence for finding in result.findings))
+
+    def test_같은_호스트_안의_이동은_따라가고_이동_응답의_쿠키도_본다(self):
+        self.routes['https://example.com/'] = (302, [('location', '/login'), ('set-cookie', 'sid=x; Secure; HttpOnly')])
+        self.routes['https://example.com/login'] = (200, SAFE_HTML_HEADERS)
+
+        result = self.run_module()
+
+        self.assertEqual(self.rules(result), {'cookie-no-samesite:sid': 'low'})
+        self.assertEqual(result.findings[0].location, 'https://example.com/login')
+
+    def test_다른_사이트로_가는_이동은_따라가지_않고_이동_주소의_쿼리는_저장하지_않는다(self):
+        login = 'https://accounts.example.net/auth?client_id=abc&state=STATE-VALUE-789'
+        self.routes['https://example.com/'] = (302, [('location', login), *SAFE_HTML_HEADERS[2:]])
+
+        result = self.run_module()
+
+        self.assertEqual(result.findings, [])
+        self.assertFalse(any('accounts.example.net' in url for url in self.requested))
+        self.assertNotIn('STATE-VALUE-789', result.raw_output.decode())
+
+    def test_다른_사이트로_넘기는_이동_응답에는_페이지_규칙을_보지_않는다(self):
+        # nginx 기본 301처럼 이동 응답에도 content-type: text/html이 붙는다. 브라우저는 이 본문을 그리지 않는다.
+        moved = (301, [('location', 'https://www.example.com/'), ('content-type', 'text/html')])
+        self.routes['http://example.com/'] = moved
+        self.routes['https://example.com/'] = (301, [*moved[1], SAFE_HTML_HEADERS[3]])
+
+        for url in ['http://example.com/', 'https://example.com/']:
+            with self.subTest(url):
+                self.assertEqual(self.run_module(self.target(url)).findings, [])
+
+        # 다른 사이트라도 http 주소로 넘기면 여전히 https를 쓰지 않는 것이다.
+        self.routes['http://example.com/'] = (301, [('location', 'http://www.example.com/')])
+        self.assertEqual(self.rules(self.run_module(self.target('http://example.com/'))), {'https-not-used': 'high'})
+
+    def test_오류_응답은_클릭재킹과_nosniff를_보지_않고_CSP는_본다(self):
+        self.routes['https://example.com/'] = (404, [('content-type', 'text/html'), SAFE_HTML_HEADERS[3]])
+
+        self.assertEqual(self.rules(self.run_module()), {'csp-missing': 'medium'})
+
+    def test_같은_헤더가_두_번_붙어도_값이_맞으면_통과한다(self):
+        # nginx add_header와 Spring Security가 같은 헤더를 함께 붙이는 경우
+        headers = [
+            ('content-type', 'text/html'), ('content-security-policy', "default-src 'self'"),
+            ('x-content-type-options', 'nosniff'), ('x-content-type-options', 'nosniff'), SAFE_HTML_HEADERS[3],
+        ]
+        cases = {
+            '한 줄': [('x-frame-options', 'DENY, DENY')],
+            '두 줄': [('x-frame-options', 'DENY'), ('x-frame-options', 'deny')],
+        }
+        for name, frame_options in cases.items():
+            with self.subTest(name):
+                self.routes['https://example.com/'] = (200, [*headers, *frame_options])
+                self.assertEqual(self.run_module().findings, [])
+
+        # ALLOW-FROM은 지금 브라우저가 지원하지 않는다.
+        self.routes['https://example.com/'] = (200, [*headers, ('x-frame-options', 'ALLOW-FROM https://a.example')])
+        self.assertEqual(self.rules(self.run_module()), {'clickjacking-missing': 'medium'})
+
+    def test_저장하는_주소와_헤더에서_비밀이_섞일_수_있는_부분을_뺀다(self):
+        self.routes['https://example.com/?invite=INVITE-1'] = (302, [
+            ('location', '/login;jsessionid=SESSION-2?next=QUERY-3#access_token=FRAGMENT-4'),
+        ])
+        self.routes['https://example.com/login;jsessionid=SESSION-2?next=QUERY-3'] = (200, [
+            *SAFE_HTML_HEADERS,
+            ('x-api-key', 'APIKEY-5'),
+            ('refresh', '0; url=/next?token=REFRESH-6'),
+            # 이름 없이 값만 있는 쿠키
+            ('set-cookie', 'NAMELESS-7; Secure; HttpOnly; SameSite=Lax'),
+        ])
+
+        result = self.run_module(self.target('https://example.com/?invite=INVITE-1'))
+
+        raw = result.raw_output.decode()
+        for secret in ['INVITE-1', 'SESSION-2', 'QUERY-3', 'FRAGMENT-4', 'APIKEY-5', 'REFRESH-6', 'NAMELESS-7']:
+            with self.subTest(secret):
+                self.assertNotIn(secret, raw)
+        self.assertEqual(json.loads(raw)['target_url'], 'https://example.com/')
+        self.assertEqual(page_location(httpx.URL('https://user:PASSWORD@example.com/a')), 'https://example.com/a')
+
+    def test_이동_주소가_올바르지_않으면_이유를_알리고_실패한다(self):
+        self.routes['https://example.com/'] = (302, [('location', 'https://example.com:abc/')])
+
+        with self.assertRaisesMessage(ScanError, '이동 주소(Location)가 올바르지 않아 따라갈 수 없습니다: https://example.com/'):
+            self.run_module()
+
+    def test_인증서를_믿을_수_없으면_높음_발견_하나만_남긴다(self):
+        self.routes['https://example.com/'] = certificate_error()
+
+        result = self.run_module()
+
+        self.assertEqual(self.rules(result), {'certificate-invalid': 'high'})
+        self.assertEqual(result.findings[0].evidence, 'certificate has expired')
+
+        # http로 등록했어도 실패한 https 주소를 위치로 남긴다.
+        self.routes['http://example.com/'] = REDIRECT_TO_HTTPS
+        result = self.run_module(self.target('http://example.com/'))
+        self.assertEqual(result.findings[0].location, 'https://example.com/')
+
+    def test_접속하지_못하면_실패한다(self):
+        with self.assertRaisesMessage(ScanError, '접속하지 못했습니다: https://example.com/'):
+            self.run_module()
+
+        self.routes['https://example.com/'] = httpx.ReadTimeout('timed out')
+        with self.assertRaisesMessage(ScanError, '10초 안에 응답이 없습니다: https://example.com/'):
+            self.run_module()
+
+    def test_localhost_주소면_컨테이너_안이라는_것을_알려_준다(self):
+        with self.assertRaisesMessage(ScanError, 'localhost가 내 컴퓨터가 아니라 컨테이너 자신입니다'):
+            self.run_module(self.target('http://localhost:8080/', environment='staging'))
+
+    def test_이동이_너무_많으면_실패한다(self):
+        self.routes['https://example.com/'] = (302, [('location', '/')])
+
+        with self.assertRaisesMessage(ScanError, '주소 이동이 5번을 넘어 멈췄습니다'):
+            self.run_module()
+        self.assertEqual(len(self.requested), 6)
+
+    def test_서버_버전과_X_Powered_By를_알린다(self):
+        self.routes['https://example.com/'] = (200, [
+            *SAFE_HTML_HEADERS, ('server', 'nginx/1.18.0'), ('x-powered-by', 'Express'),
+        ])
+
+        self.assertEqual(self.rules(self.run_module()), {'server-version': 'low', 'x-powered-by': 'low'})
+
+        # 버전 없이 이름만 있으면 알리지 않는다.
+        self.routes['https://example.com/'] = (200, [*SAFE_HTML_HEADERS, ('server', 'nginx')])
+        self.assertEqual(self.run_module().findings, [])
+
+    def test_취소되면_요청을_보내지_않는다(self):
+        with self.assertRaises(Cancelled):
+            self.module.run(self.target(), lambda: True)
+        self.assertEqual(self.requested, [])
+
+
 class VerdictTests(TestCase):
     """환경 단계별 판정 계산(scans/verdicts.py)"""
 
@@ -1610,8 +1927,8 @@ class VerdictTests(TestCase):
 
     def test_대상은_있는데_점검할_모듈이_없으면_불가다(self):
         self.pass_all()
-        make_target(self.project, '운영 API', kind='api')
-        Target.objects.filter(name='운영 API').update(environment=Target.Environment.PROD)
+        # apk를 점검하는 모듈은 아직 없다.
+        Target.objects.create(project=self.project, name='앱', kind='apk', environment='prod', config={'path': '/app.apk'})
 
         verdict = self.verdict('prod')
 
@@ -1648,6 +1965,19 @@ class VerdictTests(TestCase):
         self.finding(Finding.Severity.CRITICAL, target=other_target)
 
         self.assertEqual(self.verdict()['status'], 'passed')
+
+    def test_운영_웹_대상은_보안_헤더_칸으로_판정한다(self):
+        self.pass_all()
+        web = Target.objects.create(
+            project=self.project, name='운영 웹', kind='domain', environment='prod', config={'url': 'https://example.com'},
+        )
+        self.make_run('headers', target=web)
+        self.finding(Finding.Severity.MEDIUM, module='headers', target=web)
+
+        verdict = self.verdict('prod')
+
+        self.assertEqual([cell['module'] for cell in verdict['cells']], ['headers'])
+        self.assertEqual(verdict['reasons'], ['미해결 발견 1건 (보통 1)'])
 
     def test_목록용_요약은_단계별_결과만_담는다(self):
         self.pass_all()

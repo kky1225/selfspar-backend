@@ -63,10 +63,16 @@ class ScanTargetSerializer(serializers.ModelSerializer):
 
     kind_label = serializers.CharField(source='get_kind_display', read_only=True)
     environment_label = serializers.CharField(source='get_environment_display', read_only=True)
+    # 이 대상에 해당하는 모듈 key 목록. 종류뿐 아니라 환경으로도 정해지므로(예: 보안 헤더는 로컬 제외) 서버가 계산해서 보낸다.
+    # 화면은 이 목록에 없는 칸을 '해당 없음'(–)으로, 목록에 있는데 실행 기록이 없는 칸을 '점검 안 함'으로 그린다.
+    modules = serializers.SerializerMethodField()
 
     class Meta:
         model = Target
-        fields = ['id', 'name', 'kind', 'kind_label', 'environment', 'environment_label']
+        fields = ['id', 'name', 'kind', 'kind_label', 'environment', 'environment_label', 'modules']
+
+    def get_modules(self, target):
+        return [module.key for module in MODULES if module.applies_to(target)]
 
 
 class ModuleRunSerializer(serializers.ModelSerializer):
@@ -101,7 +107,7 @@ class ScanDetailSerializer(serializers.ModelSerializer):
         return {'id': scan.project.id, 'name': scan.project.name}
 
     def get_modules(self, scan):
-        # kinds: 이 모듈을 실행하는 대상 종류. 재점검에서 고르지 않은 칸('점검 안 함')과 해당 없는 칸(–)을 화면이 구분한다.
+        # kinds: 이 모듈을 실행하는 대상 종류. 화면이 대상의 modules로 해당 여부를 판단하도록 바꾸면 뺀다.
         return [{'key': module.key, 'label': module.label, 'kinds': list(module.kinds)} for module in MODULES]
 
     def get_targets(self, scan):

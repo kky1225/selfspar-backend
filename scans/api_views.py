@@ -52,7 +52,7 @@ class ScanListCreateApi(APIView):
             ]
             if not pairs:
                 return Response(
-                    {'detail': '실행할 수 있는 점검이 없습니다. 지금은 저장소 대상만 점검할 수 있습니다.'},
+                    {'detail': '실행할 수 있는 점검이 없습니다. 지금은 저장소 대상, 그리고 스테이징·운영의 도메인·API 대상만 점검할 수 있습니다.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 

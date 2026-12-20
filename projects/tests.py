@@ -38,7 +38,7 @@ class ProjectListApiTests(TestCase):
         self.assertEqual(item['stack'], ['Spring Boot', 'Kotlin'])
         self.assertEqual(item['target_count'], 1)
         self.assertIn('created_at', item)
-        # 운영 API 대상은 맞는 모듈이 없어 불가, 로컬은 대상이 없다.
+        # 운영 API 대상은 보안 헤더 칸을 아직 점검하지 않아 불가, 로컬은 대상이 없다.
         self.assertEqual(item['verdicts'], {'local': 'no_targets', 'staging': 'unused', 'prod': 'blocked'})
 
     def test_프로젝트가_늘어도_판정_때문에_쿼리가_늘지_않는다(self):
@@ -227,7 +227,7 @@ class ProjectDetailApiTests(TestCase):
         self.assertEqual([verdict['environment'] for verdict in data['verdicts']], ['local', 'staging', 'prod'])
         prod = data['verdicts'][2]
         self.assertEqual((prod['status'], prod['status_label']), ('blocked', '불가'))
-        self.assertEqual(prod['reasons'], ['이 단계에서 점검할 수 있는 모듈이 없습니다.'])
+        self.assertEqual(prod['reasons'], ['점검하지 않은 칸 1개: 운영 API · 보안 헤더'])
 
     def test_대상은_먼저_등록한_것부터_돌려준다(self):
         Target.objects.create(project=self.project, name='먼저', kind='repo', environment='local')
