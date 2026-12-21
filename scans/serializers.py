@@ -64,7 +64,7 @@ class ScanTargetSerializer(serializers.ModelSerializer):
     kind_label = serializers.CharField(source='get_kind_display', read_only=True)
     environment_label = serializers.CharField(source='get_environment_display', read_only=True)
     # 이 대상에 해당하는 모듈 key 목록. 종류뿐 아니라 환경으로도 정해지므로(예: 보안 헤더는 로컬 제외) 서버가 계산해서 보낸다.
-    # 화면은 이 목록에 없는 칸을 '해당 없음'(–)으로, 목록에 있는데 실행 기록이 없는 칸을 '점검 안 함'으로 그린다.
+    # 화면은 이 목록에 없는 칸을 '해당 없음'(–)으로 그린다. 목록에 있는데 실행 기록이 없는 칸은 재점검이면 '점검 안 함'으로 그린다.
     modules = serializers.SerializerMethodField()
 
     class Meta:
@@ -107,8 +107,8 @@ class ScanDetailSerializer(serializers.ModelSerializer):
         return {'id': scan.project.id, 'name': scan.project.name}
 
     def get_modules(self, scan):
-        # kinds: 이 모듈을 실행하는 대상 종류. 화면이 대상의 modules로 해당 여부를 판단하도록 바꾸면 뺀다.
-        return [{'key': module.key, 'label': module.label, 'kinds': list(module.kinds)} for module in MODULES]
+        # 격자의 열 이름만 보낸다. 대상마다 해당하는지는 대상의 modules로 보낸다.
+        return [{'key': module.key, 'label': module.label} for module in MODULES]
 
     def get_targets(self, scan):
         # 점검을 시작한 뒤에 등록한 대상은 이 점검과 상관없어서 빼고 보낸다.
