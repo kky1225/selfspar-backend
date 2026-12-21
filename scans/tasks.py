@@ -216,7 +216,7 @@ def run_module(run):
             if not ModuleRun.objects.select_for_update().filter(pk=run.pk, status=ModuleRun.Status.RUNNING).exists():
                 return
             findings = save_findings(run, result.findings)
-            update_statuses(run, findings)
+            update_statuses(run, findings, result.unchecked_rules)
             finish(
                 run,
                 status=ModuleRun.Status.FOUND if findings else ModuleRun.Status.PASSED,
@@ -276,9 +276,9 @@ def save_findings(run, items):
     return findings
 
 
-def update_statuses(run, findings):
+def update_statuses(run, findings, unchecked_rules):
     """이번 결과로 같은 대상·모듈 발견의 상태를 바꾼다. DefectDojo가 같은 점검 결과를 다시 가져올 때와 같은 규칙이다.
-    - 미해결인데 이번에 안 나온 발견: 해결됨
+    - 미해결인데 이번에 안 나온 발견: 해결됨. 단, 모듈이 이번에 확인하지 못한 규칙(unchecked_rules)의 발견은 그대로 둔다.
     - 해결됨인데 이번에 다시 나온 발견: 미해결(재발)
     - 위험 수용인데 다시 나오면서 심각도가 높음 이상으로 오른 발견: 미해결(높음 이상은 위험 수용할 수 없다)
     - 그 밖의 오탐·위험 수용은 사람이 정한 상태라 나오든 안 나오든 그대로 둔다.
@@ -293,7 +293,8 @@ def update_statuses(run, findings):
         status__in=[Finding.Status.OPEN, Finding.Status.FIXED, Finding.Status.RISK_ACCEPTED],
     ).order_by('pk'):
         if finding.status == Finding.Status.OPEN and finding.pk not in found:
-            changes.append((finding, Finding.Status.FIXED, ''))
+            if finding.rule_id not in unchecked_rules:
+                changes.append((finding, Finding.Status.FIXED, ''))
         elif finding.status == Finding.Status.FIXED and finding.pk in found:
             changes.append((finding, Finding.Status.OPEN, ''))
         elif finding.status == Finding.Status.RISK_ACCEPTED and finding.pk in found and not finding.can_accept_risk():

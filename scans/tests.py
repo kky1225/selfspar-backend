@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import secrets
 import ssl
@@ -83,9 +84,9 @@ class ScanCreateApiTests(ScanApiTestCase):
         self.assertEqual(
             data['modules'],
             [
-                {'key': 'secrets', 'label': '시크릿 유출', 'kinds': ['repo']},
-                {'key': 'dependencies', 'label': '의존성 취약점', 'kinds': ['repo']},
-                {'key': 'headers', 'label': '보안 헤더', 'kinds': ['domain', 'api']},
+                {'key': 'secrets', 'label': '시크릿 유출'},
+                {'key': 'dependencies', 'label': '의존성 취약점'},
+                {'key': 'headers', 'label': '보안 헤더'},
             ],
         )
 
@@ -252,6 +253,13 @@ class ScanRescanApiTests(ScanApiTestCase):
         self.repo.save()
 
         self.assert_rejected(self.rescan([self.deps_run.pk]), 'run_ids')
+
+    def test_대상_환경이_바뀌어_해당하지_않는_칸은_400이다(self):
+        # 운영일 때 보안 헤더를 점검한 뒤 로컬로 바꾼 대상. make_target은 로컬로 만든다.
+        api = make_target(self.project, 'API', 'api')
+        headers_run = ModuleRun.objects.create(scan=self.source, target=api, module='headers')
+
+        self.assert_rejected(self.rescan([headers_run.pk]), 'run_ids')
 
     def test_실행_중인_점검이_있으면_409이다(self):
         Scan.objects.create(project=self.project, status=Scan.Status.RUNNING)
@@ -1675,7 +1683,44 @@ class HeadersModuleTests(TestCase):
     def test_오류_응답은_클릭재킹과_nosniff를_보지_않고_CSP는_본다(self):
         self.routes['https://example.com/'] = (404, [('content-type', 'text/html'), SAFE_HTML_HEADERS[3]])
 
-        self.assertEqual(self.rules(self.run_module()), {'csp-missing': 'medium'})
+        result = self.run_module()
+
+        self.assertEqual(self.rules(result), {'csp-missing': 'medium'})
+
+    def test_웹_대상이_오류로_답하면_헤더가_있어도_확인하지_못한_것이다(self):
+        # 오류 페이지의 헤더는 앞단 서버나 프레임워크가 따로 붙인 것일 수 있다.
+        self.routes['https://example.com/'] = (403, SAFE_HTML_HEADERS)
+
+        result = self.run_module()
+
+        self.assertEqual(result.findings, [])
+        for rule_id in ['csp-missing', 'clickjacking-missing', 'nosniff-missing', 'cookie-no-secure', 'x-powered-by']:
+            self.assertIn(rule_id, result.unchecked_rules)
+        self.assertNotIn('http-not-redirected', result.unchecked_rules)
+        self.assertEqual(json.loads(result.raw_output)['unchecked_rules'], sorted(result.unchecked_rules))
+
+    def test_API가_오류로_답하면_헤더가_없는_규칙만_확인하지_못한_것이다(self):
+        # API 기본 주소는 늘 401인 경우가 많다. 헤더를 붙여 고쳤으면 해결됨으로 바뀌어야 한다.
+        target = self.target(kind='api')
+        self.routes['https://example.com/'] = (401, [('content-type', 'application/json')])
+        self.assertEqual(
+            self.run_module(target).unchecked_rules, {'csp-missing', 'clickjacking-missing', 'nosniff-missing'},
+        )
+
+        self.routes['https://example.com/'] = (401, [('content-type', 'application/json'), *SAFE_HTML_HEADERS[1:]])
+        self.assertEqual(self.run_module(target).unchecked_rules, set())
+
+    def test_이동_응답이나_http로_끝나면_보지_못한_규칙을_알린다(self):
+        self.routes['https://example.com/'] = (302, [('location', 'https://login.example.net/')])
+        self.assertEqual(
+            self.run_module().unchecked_rules, {'csp-missing', 'clickjacking-missing', 'nosniff-missing'},
+        )
+
+        self.routes['http://example.com/'] = (200, SAFE_HTML_HEADERS)
+        self.assertEqual(
+            self.run_module(self.target('http://example.com/')).unchecked_rules,
+            {'hsts-missing', 'cookie-no-secure', 'http-not-redirected', 'certificate-invalid'},
+        )
 
     def test_같은_헤더가_두_번_붙어도_값이_맞으면_통과한다(self):
         # nginx add_header와 Spring Security가 같은 헤더를 함께 붙이는 경우
@@ -1703,7 +1748,8 @@ class HeadersModuleTests(TestCase):
         self.routes['https://example.com/login;jsessionid=SESSION-2?next=QUERY-3'] = (200, [
             *SAFE_HTML_HEADERS,
             ('x-api-key', 'APIKEY-5'),
-            ('refresh', '0; url=/next?token=REFRESH-6'),
+            ('refresh', '0; url=/next?ids=1,2&token=REFRESH-6'),
+            ('content-location', '/login;jsessionid=CONTENT-8'),
             # 이름 없이 값만 있는 쿠키
             ('set-cookie', 'NAMELESS-7; Secure; HttpOnly; SameSite=Lax'),
         ])
@@ -1711,17 +1757,66 @@ class HeadersModuleTests(TestCase):
         result = self.run_module(self.target('https://example.com/?invite=INVITE-1'))
 
         raw = result.raw_output.decode()
-        for secret in ['INVITE-1', 'SESSION-2', 'QUERY-3', 'FRAGMENT-4', 'APIKEY-5', 'REFRESH-6', 'NAMELESS-7']:
+        for secret in ['INVITE-1', 'SESSION-2', 'QUERY-3', 'FRAGMENT-4', 'APIKEY-5', 'REFRESH-6', 'NAMELESS-7', 'CONTENT-8']:
             with self.subTest(secret):
                 self.assertNotIn(secret, raw)
         self.assertEqual(json.loads(raw)['target_url'], 'https://example.com/')
         self.assertEqual(page_location(httpx.URL('https://user:PASSWORD@example.com/a')), 'https://example.com/a')
+        self.assertEqual(page_location(httpx.URL('https://example.com/a%3Fb;jsessionid=S/c')), 'https://example.com/a%3Fb/c')
+
+    def test_httpx가_요청_주소를_로그로_남기지_않는다(self):
+        # httpx는 전체 주소를 INFO로 남긴다. worker는 INFO부터 출력한다.
+        self.assertFalse(logging.getLogger('httpx').isEnabledFor(logging.INFO))
 
     def test_이동_주소가_올바르지_않으면_이유를_알리고_실패한다(self):
-        self.routes['https://example.com/'] = (302, [('location', 'https://example.com:abc/')])
+        # 잘못된 포트, 호스트도 /도 없는 주소, 잘못된 국제화 도메인. httpx가 내는 오류 종류가 서로 다르다.
+        for location in ['https://example.com:abc/', 'https:login', 'myapp:callback', 'https://xn--a/']:
+            with self.subTest(location):
+                self.routes['https://example.com/'] = (302, [('location', location)])
+                message = '이동 주소(Location)가 올바르지 않아 따라갈 수 없습니다: https://example.com/'
+                with self.assertRaisesMessage(ScanError, message):
+                    self.run_module()
 
-        with self.assertRaisesMessage(ScanError, '이동 주소(Location)가 올바르지 않아 따라갈 수 없습니다: https://example.com/'):
+    def test_이동이_아닌_응답의_잘못된_Location은_가리고_계속_점검한다(self):
+        self.routes['https://example.com/'] = (200, [*SAFE_HTML_HEADERS, ('location', 'https://example.com:abc/')])
+
+        result = self.run_module()
+
+        self.assertEqual(result.findings, [])
+        self.assertIn(['location', '***'], json.loads(result.raw_output)['requests'][0]['headers'])
+
+    def test_서버_장애_응답이면_결과를_남기지_않고_실패한다(self):
+        # 이상 없음으로 끝내면 안 나온 기존 발견이 '해결됨'으로 바뀐다.
+        self.routes['https://example.com/'] = (503, [('content-type', 'text/plain')])
+
+        with self.assertRaisesMessage(ScanError, '서버가 오류로 응답해 점검하지 못했습니다: https://example.com/ (503)'):
             self.run_module()
+
+    def test_http로_서비스하지_않으면_괜찮고_답이_늦으면_실패한다(self):
+        self.routes['https://example.com/'] = (200, SAFE_HTML_HEADERS)
+        cases = {
+            '방화벽이 답하지 않음': httpx.ConnectTimeout('timed out'),
+            'nginx return 444': httpx.RemoteProtocolError('Server disconnected without sending a response.'),
+            '연결을 강제로 끊음': httpx.ReadError('Connection reset by peer'),
+        }
+        for name, error in cases.items():
+            with self.subTest(name):
+                self.routes['http://example.com/'] = error
+                self.assertEqual(self.run_module().findings, [])
+
+        self.routes['http://example.com/'] = httpx.ReadTimeout('timed out')
+        with self.assertRaisesMessage(ScanError, '10초 안에 응답이 없습니다: http://example.com/'):
+            self.run_module()
+
+    def test_http가_오류로_답해도_https로_넘기지_않은_것이다(self):
+        self.routes['https://example.com/'] = (200, SAFE_HTML_HEADERS)
+        self.routes['http://example.com/'] = (503, [])
+
+        self.assertEqual(self.rules(self.run_module()), {'http-not-redirected': 'medium'})
+
+    def test_등록한_주소의_호스트가_잘못되면_이유를_알리고_실패한다(self):
+        with self.assertRaisesMessage(ScanError, '등록한 주소가 올바르지 않습니다'):
+            self.run_module(self.target('https://xn--a/'))
 
     def test_인증서를_믿을_수_없으면_높음_발견_하나만_남긴다(self):
         self.routes['https://example.com/'] = certificate_error()
@@ -1730,6 +1825,9 @@ class HeadersModuleTests(TestCase):
 
         self.assertEqual(self.rules(result), {'certificate-invalid': 'high'})
         self.assertEqual(result.findings[0].evidence, 'certificate has expired')
+        # 헤더를 받지 못했으므로 나머지 규칙은 확인하지 못했다.
+        self.assertIn('csp-missing', result.unchecked_rules)
+        self.assertNotIn('certificate-invalid', result.unchecked_rules)
 
         # http로 등록했어도 실패한 https 주소를 위치로 남긴다.
         self.routes['http://example.com/'] = REDIRECT_TO_HTTPS

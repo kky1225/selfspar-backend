@@ -2,6 +2,7 @@
 규칙과 심각도는 ZAP의 수동 점검 규칙(https://www.zaproxy.org/docs/alerts/)과 OWASP 치트시트를 따른다.
 공격 요청은 보내지 않고 GET만 보낸다. 응답 본문은 읽지 않는다."""
 import json
+import logging
 import re
 import ssl
 
@@ -11,6 +12,9 @@ from findings.models import Finding
 from projects.models import Target
 
 from .base import Cancelled, FindingData, ModuleResult, ScanError, ScanModule
+
+# httpx는 요청마다 전체 주소를 INFO 로그로 남긴다. 주소의 쿼리에 든 일회용 값이 worker 로그에 남지 않게 끈다.
+logging.getLogger('httpx').setLevel(logging.WARNING)
 
 # 규칙을 바꾸면 올린다. 같은 서버라도 규칙이 다르면 결과가 달라지므로 도구 버전 칸에 함께 남긴다.
 RULES_VERSION = '1'
@@ -27,7 +31,7 @@ EVIDENCE_LIMIT = 300
 COOKIE_NAME_LIMIT = 100
 # 이름에 이 단어가 든 응답 헤더는 값을 가린다. 로그인 토큰 같은 값이 원본 결과 파일에 남지 않게 한다.
 SECRET_HEADER_WORDS = ('cookie', 'token', 'secret', 'auth', 'key', 'session', 'password', 'jwt', 'csrf')
-# 값에 주소가 들어가는 응답 헤더. 주소의 쿼리를 빼고 남긴다. Location은 따로 정리한다.
+# 값에 주소가 들어가는 응답 헤더. 주소에 토큰이 섞일 수 있고 규칙에서 쓰지 않으므로 값을 가린다. Location은 주소만 정리해서 남긴다.
 URL_HEADERS = {'content-location', 'refresh', 'link'}
 HTML_TYPES = {'text/html', 'application/xhtml+xml'}
 # worker 컨테이너 안에서 이 주소는 내 컴퓨터가 아니라 컨테이너 자신이다.
@@ -56,8 +60,19 @@ RULES = {
 }
 
 
+# 브라우저가 그리는 페이지(또는 API 응답)에 있어야 하는 헤더 규칙
+PAGE_RULES = {'csp-missing', 'clickjacking-missing', 'nosniff-missing'}
+# 도착한 응답의 내용으로 판단하는 규칙. 접속 방식(HTTPS, 인증서)을 보는 규칙은 뺀다.
+RESPONSE_RULES = set(RULES) - {'https-not-used', 'http-not-redirected', 'certificate-invalid'}
+
+
 class RequestFailed(ScanError):
     """주소에 접속하지 못했거나 응답이 없을 때."""
+
+
+class NotServed(RequestFailed):
+    """그 주소로 서비스하지 않는 것으로 볼 수 있을 때. 포트에 연결하지 못했거나(거부, 방화벽의 무응답),
+    서버가 응답 없이 연결을 끊었다(예: nginx의 return 444). DNS 같은 네트워크 문제도 여기에 들어온다."""
 
 
 class CertificateInvalid(Exception):
@@ -96,25 +111,39 @@ class HeadersModule(ScanModule):
             except CertificateInvalid as e:
                 # 인증서를 믿을 수 없으면 헤더를 받지 못한다. 인증서를 고친 뒤 다시 점검하면 나머지 규칙을 본다.
                 findings = [self.finding('certificate-invalid', e.location, e.reason)]
-                return self.result(url, log, findings)
-            findings = self.check_headers(target, responses)
+                return self.result(url, log, findings, unchecked_rules=set(RULES) - {'certificate-invalid'})
+            final = responses[-1]
+            if final.status_code >= 500:
+                # 서버 장애 중의 응답은 실제 페이지가 아니다. 결과로 남기면 안 나온 기존 발견이 '해결됨'으로 바뀌므로 실패로 끝낸다.
+                raise ScanError(f'서버가 오류로 응답해 점검하지 못했습니다: {page_location(final.url)} ({final.status_code})')
+            findings, unchecked_rules = self.check_headers(target, responses)
             findings += self.check_http_redirect(client, responses, log, cancelled)
-        return self.result(url, log, findings)
+        return self.result(url, log, findings, unchecked_rules)
 
-    def result(self, url, log, findings):
+    def result(self, url, log, findings, unchecked_rules):
         raw_output = json.dumps(
-            {'rules_version': RULES_VERSION, 'target_url': page_location(httpx.URL(url)), 'requests': log},
+            {
+                'rules_version': RULES_VERSION,
+                'target_url': page_location(httpx.URL(url)),
+                'unchecked_rules': sorted(unchecked_rules),
+                'requests': log,
+            },
             ensure_ascii=False, indent=2,
         ).encode()
         return ModuleResult(
             tool_version=f'selfspar 규칙 {RULES_VERSION} (httpx {httpx.__version__})',
             raw_output=raw_output,
             findings=findings,
+            unchecked_rules=unchecked_rules,
         )
 
     def fetch(self, client, url, log, cancelled):
         """주소에 GET을 보내고 같은 호스트 안의 이동을 따라간다. 지나온 응답 목록을 돌려준다. 마지막이 도착한 페이지다."""
-        host = httpx.URL(url).host
+        try:
+            host = httpx.URL(url).host
+        except (httpx.InvalidURL, UnicodeError):
+            # 등록할 때의 주소 검사는 통과했지만 국제화 도메인(xn--...)이 잘못된 경우 등
+            raise ScanError('등록한 주소가 올바르지 않습니다. 대상의 주소를 확인하세요.')
         responses = []
         for _ in range(MAX_REDIRECTS + 1):
             response = self.request(client, url, log, cancelled)
@@ -136,26 +165,36 @@ class HeadersModule(ScanModule):
             # 본문은 읽지 않고 닫는다. 헤더만 보면 되고, 주소가 큰 파일이어도 내려받지 않는다.
             with client.stream('GET', url) as response:
                 pass
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as e:
             log.append({'url': location, 'error': 'timeout'})
-            raise RequestFailed(f'{REQUEST_TIMEOUT}초 안에 응답이 없습니다: {location}')
+            failure = NotServed if isinstance(e, httpx.ConnectTimeout) else RequestFailed
+            raise failure(f'{REQUEST_TIMEOUT}초 안에 응답이 없습니다: {location}')
+        except (httpx.InvalidURL, UnicodeError):
+            # 이동 주소(Location)의 형식이나 호스트 이름이 잘못되면 httpx가 다음 요청을 준비하다 이 오류를 그대로 내기도 한다.
+            raise invalid_location(location, log)
         except httpx.TransportError as e:
             reason = certificate_error(e)
             if reason:
                 log.append({'url': location, 'error': reason})
                 raise CertificateInvalid(reason, location)
             if isinstance(e, httpx.RemoteProtocolError) and 'location header' in str(e):
-                # 이동 주소(Location)가 잘못되면 httpx가 응답을 넘기기 전에 이 오류를 낸다.
-                # 주소 값은 비밀이 섞여 있을 수 있어서 문구에 넣지 않는다.
-                log.append({'url': location, 'error': 'invalid location header'})
-                raise RequestFailed(f'이동 주소(Location)가 올바르지 않아 따라갈 수 없습니다: {location}')
-            # 응답 형식 오류 문구에는 받은 헤더 줄이 그대로 들어갈 수 있어서(쿠키 값 등) 정해 둔 문구만 남긴다.
-            detail = '응답이 HTTP 형식에 맞지 않음' if isinstance(e, httpx.RemoteProtocolError) else str(e)
+                # 이동 주소(Location)를 읽을 수 없으면 httpx가 응답을 넘기기 전에 이 오류를 낸다.
+                raise invalid_location(location, log)
+            disconnected = isinstance(e, httpx.RemoteProtocolError) and 'Server disconnected' in str(e)
+            if disconnected:
+                detail = '서버가 응답 없이 연결을 끊음'
+            elif isinstance(e, httpx.RemoteProtocolError):
+                # 응답 형식 오류 문구에는 받은 헤더 줄이 그대로 들어갈 수 있어서(쿠키 값 등) 정해 둔 문구만 남긴다.
+                detail = '응답이 HTTP 형식에 맞지 않음'
+            else:
+                detail = str(e)
             log.append({'url': location, 'error': detail})
             hint = ''
             if httpx.URL(url).host in LOCAL_HOSTS:
                 hint = ' (점검은 worker 컨테이너 안에서 돌아서 localhost가 내 컴퓨터가 아니라 컨테이너 자신입니다.)'
-            raise RequestFailed(f'접속하지 못했습니다: {location} ({detail}){hint}')
+            # NetworkError: 연결 실패(ConnectError)와 연결을 강제로 끊은 경우(ReadError 등)
+            failure = NotServed if disconnected or isinstance(e, httpx.NetworkError) else RequestFailed
+            raise failure(f'접속하지 못했습니다: {location} ({detail}){hint}')
         log.append({
             'url': location,
             'status': response.status_code,
@@ -166,20 +205,31 @@ class HeadersModule(ScanModule):
         return response
 
     def check_headers(self, target, responses):
-        """도착한 페이지의 응답 헤더와, 오는 길에 받은 쿠키를 규칙마다 확인한다."""
+        """도착한 페이지의 응답 헤더와, 오는 길에 받은 쿠키를 규칙마다 확인한다. (발견 목록, 확인하지 못한 규칙)을 돌려준다."""
         final = responses[-1]
         headers = final.headers
         location = page_location(final.url)
         is_https = final.url.scheme == 'https'
         # 다른 사이트로 넘어가는 이동 응답이면 그 다음 주소. 같은 사이트 안의 이동은 이미 따라왔다.
         next_url = redirect_url(final)
-        # 이동(3xx) 응답의 본문은 브라우저가 그리지 않고, 오류(4xx·5xx) 응답은 실제 페이지가 아니다.
+        # 이동(3xx) 응답의 본문은 브라우저가 그리지 않고, 오류(4xx) 응답은 실제 페이지가 아니다. 5xx는 run에서 이미 실패로 끝냈다.
         # ZAP도 기본 설정에서 이런 응답은 아래 표시한 규칙을 보지 않는다.
         is_redirect = 300 <= final.status_code < 400
         is_error = final.status_code >= 400
         content_type = headers.get('content-type', '').split(';')[0].strip().lower()
         csp = ', '.join(headers.get_list('content-security-policy'))
+        # 헤더가 두 번 붙어 'DENY, DENY'가 되어도 브라우저는 DENY로 본다.
+        # CSP의 frame-ancestors가 X-Frame-Options를 대신한다(ZAP 10020도 frame-ancestors가 있으면 알리지 않는다).
+        frame_options = headers.get_list('x-frame-options')
+        frame_ok = 'frame-ancestors' in csp.lower() or (
+            bool(frame_options)
+            and all('deny' in value.lower() or 'sameorigin' in value.lower() for value in frame_options)
+        )
+        nosniff = headers.get_list('x-content-type-options')
+        nosniff_ok = bool(nosniff) and all('nosniff' in value.lower() for value in nosniff)
         findings = []
+        # 이 응답으로는 확인할 수 없는 규칙. 기존 발견을 '해결됨'으로 바꾸지 않게 한다.
+        unchecked_rules = set()
 
         def add(rule_id, evidence, key=None):
             findings.append(self.finding(rule_id, location, evidence, key))
@@ -195,21 +245,30 @@ class HeadersModule(ScanModule):
             if not csp:
                 report_only = headers.get('content-security-policy-report-only')
                 add('csp-missing', 'Content-Security-Policy: (없음)' + (' · Report-Only만 있음' if report_only else ''))
-            # ZAP 10020: 이동·오류 응답을 뺀다. 헤더가 두 번 붙어 'DENY, DENY'가 되어도 브라우저는 DENY로 본다.
-            # CSP의 frame-ancestors가 X-Frame-Options를 대신한다(ZAP 10020도 frame-ancestors가 있으면 알리지 않는다).
-            frame_options = headers.get_list('x-frame-options')
-            frame_ok = frame_options and all(
-                'deny' in value.lower() or 'sameorigin' in value.lower() for value in frame_options
-            )
-            if not is_error and not frame_ok and 'frame-ancestors' not in csp.lower():
+            # ZAP 10020: 이동·오류 응답을 뺀다.
+            if not is_error and not frame_ok:
                 shown = ', '.join(frame_options) or '(없음)'
                 add('clickjacking-missing', f'X-Frame-Options: {shown}, CSP frame-ancestors: (없음)')
 
         # ZAP 10021: 이동·오류 응답을 뺀다. HTML이 아닌 응답(JSON 등)에도 본다.
-        nosniff = headers.get_list('x-content-type-options')
-        nosniff_ok = nosniff and all('nosniff' in value.lower() for value in nosniff)
         if not is_redirect and not is_error and not nosniff_ok:
             add('nosniff-missing', f'X-Content-Type-Options: {", ".join(nosniff) or "(없음)"}')
+
+        if is_redirect:
+            # 다른 사이트로 넘기는 응답에는 볼 페이지가 없다.
+            unchecked_rules |= PAGE_RULES
+        elif is_error and target.kind == Target.Kind.DOMAIN:
+            # 웹 페이지 대신 오류(잠깐 막힌 403·429 등)가 왔다. 오류 페이지의 헤더·쿠키는 실제 페이지와 다를 수 있다.
+            unchecked_rules |= RESPONSE_RULES
+        elif is_error:
+            # API 기본 주소는 늘 401·404인 경우가 많다. 전부 확인 못 함으로 두면 고쳐도 해결됨이 되지 않으므로,
+            # 헤더가 붙어 있으면 확인한 것으로 보고 없는 규칙만 남긴다.
+            if content_type not in HTML_TYPES and not csp:
+                unchecked_rules.add('csp-missing')
+            if not frame_ok:
+                unchecked_rules.add('clickjacking-missing')
+            if not nosniff_ok:
+                unchecked_rules.add('nosniff-missing')
 
         # HSTS는 https 응답에만 붙인다. http 응답의 HSTS는 브라우저가 무시한다.
         if is_https:
@@ -217,6 +276,11 @@ class HeadersModule(ScanModule):
             max_age = re.search(r'max-age\s*=\s*"?(\d+)', hsts, re.IGNORECASE)
             if not max_age or int(max_age.group(1)) == 0:
                 add('hsts-missing', f'Strict-Transport-Security: {hsts or "(없음)"}')
+        else:
+            # http로 끝났으면 https 응답에서만 보는 규칙은 확인하지 못했다.
+            unchecked_rules |= {'hsts-missing', 'cookie-no-secure', 'http-not-redirected'}
+            if not any(response.url.scheme == 'https' for response in responses):
+                unchecked_rules.add('certificate-invalid')
 
         server = headers.get('server', '')
         # 이름만(nginx)은 흔해서 두고, 버전(nginx/1.18.0)이 보일 때만 알린다(ZAP 10036의 버전 노출).
@@ -233,7 +297,7 @@ class HeadersModule(ScanModule):
                 add('api-cache-allowed', f'Cache-Control: {cache_control or "(없음)"}')
 
         findings += self.check_cookies(responses, location)
-        return findings
+        return findings, unchecked_rules
 
     def check_cookies(self, responses, location):
         """오는 길의 모든 응답이 심은 쿠키의 옵션을 본다. 로그인 쿠키는 이동(302) 응답에서 심는 경우가 많다."""
@@ -272,8 +336,10 @@ class HeadersModule(ScanModule):
         http_url = final.url.copy_with(scheme='http')
         try:
             response = self.request(client, str(http_url), log, cancelled)
-        except RequestFailed:
+        except NotServed:
+            # 연결은 되는데 답이 늦거나 형식이 깨진 경우는 넘어가는지 알 수 없으므로 칸을 실패로 끝낸다.
             return []
+        # 오류 응답(503 등)도 http로 답한 것이다. https로 넘기지 않았으므로 발견으로 남긴다.
         next_url = redirect_url(response)
         if next_url is not None and next_url.scheme == 'https':
             return []
@@ -297,12 +363,18 @@ class HeadersModule(ScanModule):
         )
 
 
+def invalid_location(location, log):
+    """이동 주소(Location)가 잘못된 응답을 기록하고 낼 오류를 만든다. 주소 값은 비밀이 섞여 있을 수 있어서 남기지 않는다."""
+    log.append({'url': location, 'error': 'invalid location header'})
+    return RequestFailed(f'이동 주소(Location)가 올바르지 않아 따라갈 수 없습니다: {location}')
+
+
 def redirect_url(response):
     """이동 응답이면 다음 주소(httpx.URL), 아니면 None. http·https가 아닌 주소로는 이동하지 않는다."""
     location = response.headers.get('location')
     if response.status_code not in REDIRECT_STATUSES or not location:
         return None
-    # 잘못된 주소는 httpx가 요청 단계에서 이미 막았다(request의 RemoteProtocolError 처리).
+    # 이동 응답의 잘못된 주소는 요청 단계에서 이미 걸렀다(request의 invalid_location).
     next_url = response.url.join(location)
     return next_url if next_url.scheme in ('http', 'https') else None
 
@@ -312,8 +384,11 @@ def page_location(url):
     아이디·비밀번호(https://user:pass@...), 쿼리(?code=... 같은 일회용 값), # 뒤(#access_token=...),
     경로에 붙은 세션 번호(;jsessionid=...)."""
     url = url.copy_with(username=None, password=None, query=None, fragment=None)
-    if re.search(r';jsessionid=', url.path, re.IGNORECASE):
-        url = url.copy_with(path=re.sub(r';jsessionid=[^/]*', '', url.path, flags=re.IGNORECASE))
+    # url.path는 %3F를 물음표로 풀어 버려서 다시 넣을 수 없다. 풀지 않은 raw_path에서 지운다.
+    path = url.raw_path.decode('ascii')
+    cleaned = re.sub(r'(;|%3B)jsessionid(=|%3D)[^/]*', '', path, flags=re.IGNORECASE)
+    if cleaned != path:
+        url = url.copy_with(raw_path=cleaned.encode('ascii'))
     return str(url)
 
 
@@ -352,15 +427,16 @@ def mask_cookie(value):
 
 
 def mask_header(name, value, base_url):
-    """원본 결과 파일에 남길 응답 헤더 값. 쿠키·토큰 값은 가리고, 주소가 든 값은 비밀이 섞일 수 있는 부분을 뺀다.
+    """원본 결과 파일에 남길 응답 헤더 값. 쿠키·토큰 값은 가리고, 이동 주소는 비밀이 섞일 수 있는 부분을 뺀다.
     base_url: 이 응답의 주소. 상대 주소로 온 이동 주소를 전체 주소로 바꿀 때 쓴다."""
     if name == 'set-cookie':
         return mask_cookie(value)
-    if any(word in name for word in SECRET_HEADER_WORDS):
+    if name in URL_HEADERS or any(word in name for word in SECRET_HEADER_WORDS):
         return '***'
     if name == 'location':
-        return page_location(base_url.join(value))
-    if name in URL_HEADERS:
-        # 예: Refresh: 0; url=/next?token=... , Link: </a?x=1>; rel=next
-        return re.sub(r'\?[^\s<>;,"\']*', '', value)
+        try:
+            return page_location(base_url.join(value))
+        except httpx.InvalidURL:
+            # 이동이 아닌 응답(200, 201 등)의 Location은 httpx가 검사하지 않아 잘못된 주소가 올 수 있다.
+            return '***'
     return value

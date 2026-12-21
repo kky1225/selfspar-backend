@@ -148,6 +148,17 @@ class FindingStatusTests(FindingRunTestCase):
         self.assertEqual(passed.status, ModuleRun.Status.PASSED)
         self.assertEqual(set(Finding.objects.values_list('status', flat=True)), {Finding.Status.FIXED})
 
+    def test_확인하지_못한_규칙의_미해결_발견은_안_나와도_그대로_둔다(self):
+        unchecked, checked = finding_data('fp-1'), finding_data('fp-2')
+        unchecked.rule_id, checked.rule_id = 'csp-missing', 'hsts-missing'
+        self.run_with(unchecked, checked)
+
+        self.run_fake(FakeModule('fake', ModuleResult('1.0.0', b'[]', [], {'csp-missing'})))
+
+        self.assert_status('fp-1', Finding.Status.OPEN)
+        self.assertEqual(self.events('fp-1'), [])
+        self.assert_status('fp-2', Finding.Status.FIXED)
+
     def test_해결된_발견이_다시_나오면_미해결로_되돌리고_이력을_남긴다(self):
         self.run_with(finding_data('fp-1'))
         fixed_by = self.run_with()

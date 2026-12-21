@@ -44,6 +44,8 @@ class ModuleResult:
     # 도구가 낸 결과 파일 그대로. 나중에 다시 처리할 수 있게 따로 보관한다.
     raw_output: bytes
     findings: list[FindingData] = field(default_factory=list)
+    # 이번에 확인하지 못한 규칙(rule_id). 이 규칙의 발견은 안 나왔어도 고쳐졌다는 증거가 아니라서 '해결됨'으로 바꾸지 않는다.
+    unchecked_rules: set[str] = field(default_factory=set)
 
 
 class ScanModule:
