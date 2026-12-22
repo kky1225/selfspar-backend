@@ -81,6 +81,9 @@ class ModuleRun(models.Model):
     # 도구가 낸 원본 결과 파일. SELFSPAR_SCAN_RESULTS_DIR 아래의 경로다.
     raw_output_path = models.CharField('원본 결과 파일', max_length=500, blank=True)
     error_message = models.TextField('오류 내용', blank=True)
+    # 끝난 칸에서 모듈이 확인하지 못한 규칙. 원인마다 묶음 하나다(ModuleResult.unchecked). 모두 확인했으면 빈 목록이다.
+    # 이 기능 전에 끝난 칸도 빈 목록이다. 판정은 묶음 안 규칙의 심각도로 배포를 막을지 정한다.
+    unchecked = models.JSONField('확인하지 못한 규칙', default=list, blank=True)
     started_at = models.DateTimeField('시작일', null=True, blank=True)
     finished_at = models.DateTimeField('종료일', null=True, blank=True)
 

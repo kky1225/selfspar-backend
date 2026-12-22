@@ -111,16 +111,22 @@ class HeadersModule(ScanModule):
             except CertificateInvalid as e:
                 # 인증서를 믿을 수 없으면 헤더를 받지 못한다. 인증서를 고친 뒤 다시 점검하면 나머지 규칙을 본다.
                 findings = [self.finding('certificate-invalid', e.location, e.reason)]
-                return self.result(url, log, findings, unchecked_rules=set(RULES) - {'certificate-invalid'})
+                unchecked_rules = set(RULES) - {'certificate-invalid'}
+                # https로 접속하다 난 오류라 'HTTPS를 쓰지 않음'은 확인하지 못한 규칙으로 보여 주지 않는다.
+                unchecked = [unchecked_group(
+                    'certificate', shown_rules(target, unchecked_rules - {'https-not-used'}),
+                    f'인증서를 신뢰할 수 없어 응답 헤더를 받지 못했습니다: {e.location[:FIELD_LIMIT]}',
+                )]
+                return self.result(url, log, findings, unchecked_rules, unchecked)
             final = responses[-1]
             if final.status_code >= 500:
                 # 서버 장애 중의 응답은 실제 페이지가 아니다. 결과로 남기면 안 나온 기존 발견이 '해결됨'으로 바뀌므로 실패로 끝낸다.
                 raise ScanError(f'서버가 오류로 응답해 점검하지 못했습니다: {page_location(final.url)} ({final.status_code})')
-            findings, unchecked_rules = self.check_headers(target, responses)
+            findings, unchecked_rules, unchecked = self.check_headers(target, responses)
             findings += self.check_http_redirect(client, responses, log, cancelled)
-        return self.result(url, log, findings, unchecked_rules)
+        return self.result(url, log, findings, unchecked_rules, unchecked)
 
-    def result(self, url, log, findings, unchecked_rules):
+    def result(self, url, log, findings, unchecked_rules, unchecked):
         raw_output = json.dumps(
             {
                 'rules_version': RULES_VERSION,
@@ -135,6 +141,7 @@ class HeadersModule(ScanModule):
             raw_output=raw_output,
             findings=findings,
             unchecked_rules=unchecked_rules,
+            unchecked=unchecked,
         )
 
     def fetch(self, client, url, log, cancelled):
@@ -205,7 +212,8 @@ class HeadersModule(ScanModule):
         return response
 
     def check_headers(self, target, responses):
-        """도착한 페이지의 응답 헤더와, 오는 길에 받은 쿠키를 규칙마다 확인한다. (발견 목록, 확인하지 못한 규칙)을 돌려준다."""
+        """도착한 페이지의 응답 헤더와, 오는 길에 받은 쿠키를 규칙마다 확인한다.
+        (발견 목록, 확인하지 못한 규칙, 화면에 보여 줄 확인하지 못한 규칙 묶음)을 돌려준다."""
         final = responses[-1]
         headers = final.headers
         location = page_location(final.url)
@@ -228,8 +236,8 @@ class HeadersModule(ScanModule):
         nosniff = headers.get_list('x-content-type-options')
         nosniff_ok = bool(nosniff) and all('nosniff' in value.lower() for value in nosniff)
         findings = []
-        # 이 응답으로는 확인할 수 없는 규칙. 기존 발견을 '해결됨'으로 바꾸지 않게 한다.
-        unchecked_rules = set()
+        # 이 응답으로는 확인할 수 없는 규칙을 원인별로 모은다. 기존 발견을 '해결됨'으로 바꾸지 않게 하고, 화면과 판정에 알린다.
+        redirect_rules, error_rules, https_rules = set(), set(), set()
 
         def add(rule_id, evidence, key=None):
             findings.append(self.finding(rule_id, location, evidence, key))
@@ -256,19 +264,19 @@ class HeadersModule(ScanModule):
 
         if is_redirect:
             # 다른 사이트로 넘기는 응답에는 볼 페이지가 없다.
-            unchecked_rules |= PAGE_RULES
+            redirect_rules |= PAGE_RULES
         elif is_error and target.kind == Target.Kind.DOMAIN:
             # 웹 페이지 대신 오류(잠깐 막힌 403·429 등)가 왔다. 오류 페이지의 헤더·쿠키는 실제 페이지와 다를 수 있다.
-            unchecked_rules |= RESPONSE_RULES
+            error_rules |= RESPONSE_RULES
         elif is_error:
             # API 기본 주소는 늘 401·404인 경우가 많다. 전부 확인 못 함으로 두면 고쳐도 해결됨이 되지 않으므로,
             # 헤더가 붙어 있으면 확인한 것으로 보고 없는 규칙만 남긴다.
             if content_type not in HTML_TYPES and not csp:
-                unchecked_rules.add('csp-missing')
+                error_rules.add('csp-missing')
             if not frame_ok:
-                unchecked_rules.add('clickjacking-missing')
+                error_rules.add('clickjacking-missing')
             if not nosniff_ok:
-                unchecked_rules.add('nosniff-missing')
+                error_rules.add('nosniff-missing')
 
         # HSTS는 https 응답에만 붙인다. http 응답의 HSTS는 브라우저가 무시한다.
         if is_https:
@@ -278,9 +286,9 @@ class HeadersModule(ScanModule):
                 add('hsts-missing', f'Strict-Transport-Security: {hsts or "(없음)"}')
         else:
             # http로 끝났으면 https 응답에서만 보는 규칙은 확인하지 못했다.
-            unchecked_rules |= {'hsts-missing', 'cookie-no-secure', 'http-not-redirected'}
+            https_rules |= {'hsts-missing', 'cookie-no-secure', 'http-not-redirected'}
             if not any(response.url.scheme == 'https' for response in responses):
-                unchecked_rules.add('certificate-invalid')
+                https_rules.add('certificate-invalid')
 
         server = headers.get('server', '')
         # 이름만(nginx)은 흔해서 두고, 버전(nginx/1.18.0)이 보일 때만 알린다(ZAP 10036의 버전 노출).
@@ -297,7 +305,51 @@ class HeadersModule(ScanModule):
                 add('api-cache-allowed', f'Cache-Control: {cache_control or "(없음)"}')
 
         findings += self.check_cookies(responses, location)
-        return findings, unchecked_rules
+        unchecked = self.unchecked_groups(
+            target, final, next_url, content_type in HTML_TYPES, findings, redirect_rules, error_rules, https_rules,
+        )
+        return findings, redirect_rules | error_rules | https_rules, unchecked
+
+    def unchecked_groups(self, target, final, next_url, html, findings, redirect_rules, error_rules, https_rules):
+        """확인하지 못한 규칙을 원인별 묶음으로 만든다. 규칙 하나는 먼저 나온 원인 하나에만 넣는다.
+        이번에 발견으로 나온 규칙은 확인한 것이라 뺀다. 묶음은 원인, 원인 한 줄, 고치는 방법(없으면 빈 문자열)을 담는다."""
+        # 상대 서버가 보낸 주소라 아주 길 수 있어서 발견의 위치처럼 자른다.
+        location = page_location(final.url)[:FIELD_LIMIT]
+        status = final.status_code
+        if next_url is not None:
+            redirect = (
+                f'다른 주소({page_location(next_url)[:FIELD_LIMIT]})로 넘어가 페이지를 볼 수 없었습니다.',
+                '로그인 없이 열리는 최종 주소를 대상 주소로 등록하세요.',
+            )
+        else:
+            # 304처럼 다음 주소가 없는 이동 응답
+            redirect = (f'{status} 이동 응답이라 페이지를 볼 수 없었습니다: {location}', '')
+        if target.kind == Target.Kind.DOMAIN:
+            error = (
+                f'{status} 오류로 답해 실제 페이지를 볼 수 없었습니다: {location}',
+                '로그인 없이 200으로 열리는 주소를 등록하거나, 점검 요청이 차단되지 않았는지 확인하세요.',
+            )
+        else:
+            # API 기본 주소가 늘 401·404인 것은 흔해서 고칠 방법을 안내하지 않는다.
+            error = (f'{status} 오류로 답해, 응답에 없는 헤더가 원래 없는 것인지 알 수 없습니다: {location}', '')
+            if not html:
+                # CSP·클릭재킹은 HTML에만 의미가 있다. JSON 같은 오류 응답이면 200이었어도 보지 않았을 규칙이라 보여 주지 않는다.
+                # 이동 응답에서는 빼지 않는다. 넘어간 곳이 무엇을 답하는지 보지 못했다.
+                error_rules = error_rules - {'csp-missing', 'clickjacking-missing'}
+        causes = [
+            ('redirect', redirect_rules, *redirect),
+            ('error_response', error_rules, *error),
+            ('no_https', https_rules, 'https 응답을 받지 못해 https에서만 보는 규칙을 확인하지 못했습니다.', ''),
+        ]
+        # 쿠키 규칙은 쿠키마다 따로 본다. 하나가 발견으로 나왔어도 실제 페이지의 다른 쿠키는 확인하지 못했으므로 빼지 않는다.
+        done = {finding.rule_id for finding in findings if not finding.rule_id.startswith('cookie-')}
+        groups = []
+        for reason, rules, message, hint in causes:
+            rules = shown_rules(target, rules - done)
+            if rules:
+                groups.append(unchecked_group(reason, rules, message, hint))
+                done |= rules
+        return groups
 
     def check_cookies(self, responses, location):
         """오는 길의 모든 응답이 심은 쿠키의 옵션을 본다. 로그인 쿠키는 이동(302) 응답에서 심는 경우가 많다."""
@@ -361,6 +413,32 @@ class HeadersModule(ScanModule):
             evidence=evidence[:EVIDENCE_LIMIT],
             extra={'url': reference},
         )
+
+
+def shown_rules(target, rules):
+    """화면과 판정에 보여 줄 규칙. 그 종류의 대상에 해당하지 않는 규칙(웹의 API 응답 캐시 규칙)은 뺀다."""
+    return rules if target.kind == Target.Kind.API else rules - {'api-cache-allowed'}
+
+
+def unchecked_group(reason, rules, message, hint=''):
+    """확인하지 못한 규칙 묶음 하나(ModuleResult.unchecked의 한 줄). 규칙은 심각한 것부터 늘어놓는다.
+    규칙의 제목·심각도도 함께 남긴다. 발견처럼 점검할 때의 값을 저장해 두면 화면과 판정이 모듈 코드를 몰라도 된다."""
+    order = list(Finding.Severity.values)
+    ordered = sorted(rules, key=lambda rule_id: (order.index(RULES[rule_id][1]), rule_id))
+    return {
+        'reason': reason,
+        'message': message,
+        'hint': hint,
+        'rules': [
+            {
+                'id': rule_id,
+                'title': RULES[rule_id][0],
+                'severity': RULES[rule_id][1].value,
+                'severity_label': RULES[rule_id][1].label,
+            }
+            for rule_id in ordered
+        ],
+    }
 
 
 def invalid_location(location, log):

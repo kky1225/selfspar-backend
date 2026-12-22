@@ -82,7 +82,7 @@ class ModuleRunSerializer(serializers.ModelSerializer):
         model = ModuleRun
         # 원본 결과 파일 경로는 서버 안의 경로라서 보내지 않는다.
         fields = [
-            'id', 'target', 'module', 'status', 'status_label', 'finding_count',
+            'id', 'target', 'module', 'status', 'status_label', 'finding_count', 'unchecked',
             'tool_version', 'error_message', 'started_at', 'finished_at',
         ]
 

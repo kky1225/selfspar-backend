@@ -223,6 +223,7 @@ def run_module(run):
                 raw_output_path=raw_output_path,
                 tool_version=result.tool_version,
                 finding_count=len(findings),
+                unchecked=result.unchecked,
             )
     except Exception:
         logger.exception('모듈 실행 %s의 결과 저장 중 오류', run.pk)

@@ -46,6 +46,11 @@ class ModuleResult:
     findings: list[FindingData] = field(default_factory=list)
     # 이번에 확인하지 못한 규칙(rule_id). 이 규칙의 발견은 안 나왔어도 고쳐졌다는 증거가 아니라서 '해결됨'으로 바꾸지 않는다.
     unchecked_rules: set[str] = field(default_factory=set)
+    # 화면과 판정에 보여 줄 '일부 확인 못 함'. 원인마다 묶음 하나이고 ModuleRun.unchecked에 그대로 저장한다.
+    # 예: {'reason': 'redirect', 'message': '다른 주소(...)로 넘어가 페이지를 볼 수 없었습니다.', 'hint': '...',
+    #      'rules': [{'id': 'csp-missing', 'title': 'CSP 헤더 없음', 'severity': 'medium', 'severity_label': '보통'}]}
+    # unchecked_rules보다 좁을 수 있다. 그 대상에 원래 해당하지 않는 규칙(예: JSON API 응답의 CSP)은 해결됨만 막고 여기에는 넣지 않는다.
+    unchecked: list[dict] = field(default_factory=list)
 
 
 class ScanModule:
