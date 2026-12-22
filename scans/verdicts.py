@@ -8,7 +8,10 @@ SonarQube의 품질 게이트처럼 조건을 정해 두고, 하나라도 어기
   2. 각 칸의 최신 결과가 실패가 아니다
   3. 각 칸의 최신 결과가 7일 이내다
   4. 보통 이상 미해결 발견이 없다(낮음·정보는 경고만)
-  5. 등록된 바로 앞 단계가 통과했다
+  5. 각 칸의 최신 결과에 확인하지 못한 보통 이상 규칙이 없다(낮음·정보만이면 경고만).
+     SARIF의 결과 종류 open(판단할 정보가 부족함)처럼, 확인하지 못한 것은 '이상 없음'으로 치지 않는다.
+     그 대상에서 오탐·위험 수용으로 정한 규칙은 확인했어도 막지 않았을 규칙이라 뺀다.
+  6. 등록된 바로 앞 단계가 통과했다
 수동 체크리스트는 그 기능을 만들 때 판정에 넣는다."""
 from datetime import timedelta
 
@@ -48,9 +51,11 @@ def names(cells):
 
 
 def load_results(projects):
-    """판정에 필요한 결과를 여러 프로젝트치 한 번에 읽는다. 프로젝트 수와 상관없이 쿼리 2번이다.
+    """판정에 필요한 결과를 여러 프로젝트치 한 번에 읽는다. 프로젝트 수와 상관없이 쿼리 3번이다.
     - latest: (대상 번호, 모듈)마다 가장 최근에 끝난 칸
-    - open_counts: (대상 번호, 모듈, 심각도)마다 미해결 발견 수"""
+    - open_counts: (대상 번호, 모듈, 심각도)마다 미해결 발견 수
+    - settled_rules: 오탐·위험 수용으로 정한 발견이 있는 (대상 번호, 모듈, 규칙).
+      쿠키 규칙은 쿠키 하나만 정해도 규칙 전체를 정한 것으로 본다. 모두 낮음이라 경고만 달라진다."""
     # DISTINCT ON은 PostgreSQL 기능으로, 정렬한 뒤 (대상, 모듈)마다 첫 줄만 남긴다. 그래서 최근 것이 먼저 오게 정렬한다.
     latest = {
         (run.target_id, run.module): run
@@ -63,7 +68,12 @@ def load_results(projects):
         for row in Finding.objects.filter(target__project__in=projects, status=Finding.Status.OPEN)
         .values('target_id', 'module', 'severity').annotate(count=Count('id'))
     }
-    return latest, open_counts
+    settled_rules = set(
+        Finding.objects.filter(
+            target__project__in=projects, status__in=(Finding.Status.FALSE_POSITIVE, Finding.Status.RISK_ACCEPTED),
+        ).values_list('target_id', 'module', 'rule_id').distinct()
+    )
+    return latest, open_counts, settled_rules
 
 
 def project_verdicts(project, now=None, results=None):
@@ -72,7 +82,7 @@ def project_verdicts(project, now=None, results=None):
     results는 load_results로 미리 읽어 둔 결과다. 없으면 이 프로젝트 것만 읽는다."""
     now = now or timezone.now()
     targets = list(project.targets.all())
-    latest, open_counts = results if results is not None else load_results([project])
+    latest, open_counts, settled_rules = results if results is not None else load_results([project])
 
     verdicts = []
     # 등록된(대상이 있는) 바로 앞 단계의 판정
@@ -125,6 +135,28 @@ def project_verdicts(project, now=None, results=None):
         if minor:
             verdict['warnings'].append(f'참고: 낮음·정보 미해결 발견 {minor}건은 배포를 막지 않습니다.')
 
+        # 확인하지 못한 규칙. 다른 이유(7일 지남, 발견)로 이미 막힌 칸도 함께 알린다. 그 이유를 고친 뒤 새 이유가 나타나지 않게 한다.
+        # 실패 칸은 위에서 이미 막았고 저장된 묶음도 없다.
+        unchecked_blocking, unchecked_minor = [], []
+        for cell in cells:
+            run = cell['run']
+            if run is None or run.status == ModuleRun.Status.FAILED:
+                continue
+            severities = {
+                rule['severity'] for group in run.unchecked for rule in group['rules']
+                if (cell['target'].pk, cell['module'].key, rule['id']) not in settled_rules
+            }
+            if severities & set(BLOCKING_SEVERITIES):
+                unchecked_blocking.append(cell)
+            elif severities:
+                unchecked_minor.append(cell)
+        if unchecked_blocking:
+            reasons.append(f'보통 이상 규칙을 확인하지 못한 칸 {len(unchecked_blocking)}개: {names(unchecked_blocking)}')
+        if unchecked_minor:
+            verdict['warnings'].append(
+                f'참고: 낮음·정보 규칙만 확인하지 못한 칸 {len(unchecked_minor)}개는 배포를 막지 않습니다: {names(unchecked_minor)}'
+            )
+
         if previous is not None and previous['status'] != PASSED:
             reasons.append(f'앞 단계({previous["environment_label"]})가 통과하지 못했습니다.')
 
@@ -152,6 +184,9 @@ def cell_result(cell, now):
         # 다른 API의 시각과 같은 형식(설정한 시간대, 예: +09:00)으로 보낸다.
         'finished_at': serializers.DateTimeField().to_representation(run.finished_at) if run else None,
         'stale': bool(run and run.finished_at < now - RESULT_VALID_FOR),
+        # 확인하지 못한 규칙 묶음(ModuleRun.unchecked). 화면에 '일부 확인 못 함'으로 보여 준다.
+        # 오탐·위험 수용으로 정한 규칙도 그대로 담는다. 확인하지 못한 것은 사실이고, 판정에서만 뺀다.
+        'unchecked': run.unchecked if run else [],
     }
 
 

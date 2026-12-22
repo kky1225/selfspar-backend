@@ -411,6 +411,7 @@ class ScanDetailApiTests(ScanApiTestCase):
         self.assertEqual(run['target'], self.repo.pk)
         self.assertEqual(run['status_label'], '발견')
         self.assertEqual(run['finding_count'], 2)
+        self.assertEqual(run['unchecked'], [])
         # 서버 안의 파일 경로는 화면에 보낼 필요가 없다.
         self.assertNotIn('raw_output_path', run)
 
@@ -526,6 +527,17 @@ class RunScanTests(TestCase):
         run.refresh_from_db()
         self.assertEqual(run.status, ModuleRun.Status.PASSED)
         self.assertEqual(run.finding_count, 0)
+        self.assertEqual(run.unchecked, [])
+
+    def test_확인하지_못한_규칙_묶음을_칸에_저장한다(self):
+        group = {'reason': 'redirect', 'message': 'm', 'hint': 'h', 'rules': [{'id': 'csp-missing', 'severity': 'medium'}]}
+        MODULES_BY_KEY['passed'].result = ModuleResult('1.0.0', b'[]', unchecked=[group])
+        run = self.make_run('passed')
+
+        run_scan(self.scan.pk)
+
+        run.refresh_from_db()
+        self.assertEqual((run.status, run.unchecked), (ModuleRun.Status.PASSED, [group]))
 
     def test_도구가_실패하면_실패이고_오류_내용을_남긴다(self):
         run = self.make_run('scan_error')
@@ -1722,6 +1734,133 @@ class HeadersModuleTests(TestCase):
             {'hsts-missing', 'cookie-no-secure', 'http-not-redirected', 'certificate-invalid'},
         )
 
+    def unchecked(self, result):
+        """확인하지 못한 규칙 묶음을 (원인, 규칙 이름 목록)으로 줄인다."""
+        return [(group['reason'], [rule['id'] for rule in group['rules']]) for group in result.unchecked]
+
+    def test_모두_확인했으면_확인하지_못한_규칙_묶음이_없다(self):
+        self.routes['https://example.com/'] = (200, SAFE_HTML_HEADERS)
+        self.routes['http://example.com/'] = REDIRECT_TO_HTTPS
+
+        self.assertEqual(self.run_module().unchecked, [])
+
+    def test_다른_사이트로_넘어가면_넘어간_주소와_등록_안내를_보여_준다(self):
+        self.routes['https://example.com/'] = (302, [('location', 'https://login.example.net/authorize?code=abc#token=x')])
+
+        result = self.run_module()
+
+        # 심각한 규칙부터, 같은 심각도는 이름순이다.
+        self.assertEqual(self.unchecked(result), [('redirect', ['clickjacking-missing', 'csp-missing', 'nosniff-missing'])])
+        group = result.unchecked[0]
+        # 넘어간 주소의 쿼리·# 뒤는 비밀이 섞일 수 있어서 뺀다.
+        self.assertEqual(group['message'], '다른 주소(https://login.example.net/authorize)로 넘어가 페이지를 볼 수 없었습니다.')
+        self.assertEqual(group['hint'], '로그인 없이 열리는 최종 주소를 대상 주소로 등록하세요.')
+        self.assertEqual(group['rules'][0], {
+            'id': 'clickjacking-missing', 'title': '클릭재킹 방지 헤더 없음', 'severity': 'medium', 'severity_label': '보통',
+        })
+
+    def test_http에서_다른_사이트의_https로_넘어가면_https_규칙도_확인하지_못한_것이다(self):
+        self.routes['http://example.com/'] = (301, [('location', 'https://www.example.com/')])
+
+        result = self.run_module(self.target('http://example.com/'))
+
+        self.assertEqual(result.findings, [])
+        self.assertEqual(self.unchecked(result), [
+            ('redirect', ['clickjacking-missing', 'csp-missing', 'nosniff-missing']),
+            ('no_https', ['certificate-invalid', 'http-not-redirected', 'cookie-no-secure', 'hsts-missing']),
+        ])
+        self.assertEqual(result.unchecked[1]['hint'], '')
+
+    def test_웹_대상이_오류로_답하면_원인과_안내를_보여_준다(self):
+        self.routes['https://example.com/'] = (403, [*SAFE_HTML_HEADERS, ('x-powered-by', 'Express')])
+
+        result = self.run_module()
+
+        [(reason, rules)] = self.unchecked(result)
+        self.assertEqual(reason, 'error_response')
+        # API 대상에만 보는 규칙과, 발견으로 나와 확인한 규칙은 넣지 않는다.
+        self.assertNotIn('api-cache-allowed', rules)
+        self.assertNotIn('x-powered-by', rules)
+        self.assertIn('csp-missing', rules)
+        group = result.unchecked[0]
+        self.assertEqual(group['message'], '403 오류로 답해 실제 페이지를 볼 수 없었습니다: https://example.com/')
+        self.assertEqual(group['hint'], '로그인 없이 200으로 열리는 주소를 등록하거나, 점검 요청이 차단되지 않았는지 확인하세요.')
+
+    def test_API가_JSON_오류로_답하면_CSP와_클릭재킹은_보여_주지_않는다(self):
+        # 200 JSON이었어도 보지 않는 규칙이다. 해결됨으로 바뀌지 않게 하는 것만 남긴다.
+        target = self.target(kind='api')
+        self.routes['https://example.com/'] = (401, [('content-type', 'application/json')])
+
+        result = self.run_module(target)
+
+        self.assertIn('csp-missing', result.unchecked_rules)
+        self.assertEqual(self.unchecked(result), [('error_response', ['nosniff-missing'])])
+        self.assertEqual(result.unchecked[0]['hint'], '')
+
+        self.routes['https://example.com/'] = (401, [('content-type', 'application/json'), *SAFE_HTML_HEADERS[1:]])
+        self.assertEqual(self.run_module(target).unchecked, [])
+
+    def test_인증서를_믿을_수_없으면_나머지_규칙을_확인하지_못했다고_보여_준다(self):
+        self.routes['https://example.com/'] = certificate_error()
+
+        [(reason, rules)] = self.unchecked(self.run_module())
+
+        self.assertEqual(reason, 'certificate')
+        self.assertIn('csp-missing', rules)
+        self.assertNotIn('certificate-invalid', rules)
+        self.assertNotIn('api-cache-allowed', rules)
+        # https로 접속하다 난 오류라 HTTPS를 쓰는 것은 안다.
+        self.assertNotIn('https-not-used', rules)
+        [(_, api_rules)] = self.unchecked(self.run_module(self.target(kind='api')))
+        self.assertIn('api-cache-allowed', api_rules)
+
+    def test_API가_다른_사이트로_넘어가면_응답_형식과_상관없이_모두_확인하지_못한_것이다(self):
+        for headers in [[], [('content-type', 'text/html')], [('content-type', 'application/json')]]:
+            with self.subTest(headers=headers):
+                self.routes['https://example.com/'] = (302, [('location', 'https://login.example.net/'), *headers])
+                self.assertEqual(
+                    self.unchecked(self.run_module(self.target(kind='api'))),
+                    [('redirect', ['clickjacking-missing', 'csp-missing', 'nosniff-missing'])],
+                )
+
+    def test_API가_HTML_오류로_답하면_클릭재킹을_확인하지_못한_것이다(self):
+        self.routes['https://example.com/'] = (404, [('content-type', 'text/html'), *SAFE_HTML_HEADERS[2:]])
+
+        result = self.run_module(self.target(kind='api'))
+
+        # CSP는 오류 페이지에서도 보므로 발견으로 나온다.
+        self.assertIn('csp-missing', self.rules(result))
+        self.assertEqual(self.unchecked(result), [('error_response', ['clickjacking-missing'])])
+
+    def test_http로만_답하면_발견과_함께_https_규칙을_확인하지_못했다고_알린다(self):
+        self.routes['http://example.com/'] = (200, SAFE_HTML_HEADERS)
+
+        result = self.run_module(self.target('http://example.com/'))
+
+        self.assertEqual(self.rules(result), {'https-not-used': 'high'})
+        self.assertEqual(
+            self.unchecked(result),
+            [('no_https', ['certificate-invalid', 'http-not-redirected', 'cookie-no-secure', 'hsts-missing'])],
+        )
+
+    def test_오류_응답의_쿠키가_발견으로_나와도_쿠키_규칙은_확인하지_못한_것이다(self):
+        self.routes['https://example.com/'] = (403, [*SAFE_HTML_HEADERS, ('set-cookie', 'block=1; Secure; HttpOnly')])
+
+        result = self.run_module()
+
+        self.assertEqual(self.rules(result), {'cookie-no-samesite:block': 'low'})
+        [(_, rules)] = self.unchecked(result)
+        self.assertIn('cookie-no-samesite', rules)
+
+    def test_넘어간_주소의_계정_정보는_지우고_긴_주소는_자른다(self):
+        self.routes['https://example.com/'] = (302, [('location', 'https://user:pass@login.example.net/' + 'a' * 2000)])
+
+        message = self.run_module().unchecked[0]['message']
+
+        self.assertNotIn('pass', message)
+        self.assertIn('https://login.example.net/aaa', message)
+        self.assertLess(len(message), 600)
+
     def test_같은_헤더가_두_번_붙어도_값이_맞으면_통과한다(self):
         # nginx add_header와 Spring Security가 같은 헤더를 함께 붙이는 경우
         headers = [
@@ -1879,23 +2018,38 @@ class VerdictTests(TestCase):
         self.now = timezone.now()
 
     # run이라는 이름은 unittest가 테스트를 실행하는 메서드(TestCase.run)라서 쓰면 안 된다.
-    def make_run(self, module, status=ModuleRun.Status.PASSED, days_ago=1, target=None):
+    def make_run(self, module, status=ModuleRun.Status.PASSED, days_ago=1, target=None, unchecked=()):
         """그 칸을 days_ago일 전에 끝낸 점검 결과 하나를 만든다."""
         scan = Scan.objects.create(project=self.project, status=Scan.Status.DONE)
         finished = self.now - timedelta(days=days_ago)
         return ModuleRun.objects.create(
             scan=scan, target=target or self.local, module=module, status=status, started_at=finished, finished_at=finished,
+            unchecked=list(unchecked),
+        )
+
+    def unchecked(self, *rules):
+        """확인하지 못한 규칙 묶음 하나. rules는 (규칙 이름, 심각도)들이다."""
+        return {
+            'reason': 'redirect', 'message': '다른 주소로 넘어갔습니다.', 'hint': '',
+            'rules': [{'id': rule_id, 'title': rule_id, 'severity': severity, 'severity_label': ''} for rule_id, severity in rules],
+        }
+
+    def prod_web(self):
+        """로컬 단계를 통과시켜 두고 운영 웹 대상을 만든다. 운영 판정은 앞 단계가 통과해야 통과할 수 있다."""
+        self.pass_all()
+        return Target.objects.create(
+            project=self.project, name='운영 웹', kind='domain', environment='prod', config={'url': 'https://example.com'},
         )
 
     def pass_all(self, target=None, days_ago=1):
         self.make_run('secrets', target=target, days_ago=days_ago)
         self.make_run('dependencies', target=target, days_ago=days_ago)
 
-    def finding(self, severity, status=Finding.Status.OPEN, module='dependencies', target=None, fingerprint=None):
+    def finding(self, severity, status=Finding.Status.OPEN, module='dependencies', target=None, fingerprint=None, rule_id='r'):
         until = timezone.localdate() + timedelta(days=5) if status == Finding.Status.RISK_ACCEPTED else None
         return Finding.objects.create(
             target=target or self.local, module=module, fingerprint=fingerprint or f'{severity}-{status}-{module}',
-            rule_id='r', title='t', severity=severity, location='a:1', status=status, accepted_until=until,
+            rule_id=rule_id, title='t', severity=severity, location='a:1', status=status, accepted_until=until,
         )
 
     def verdict(self, stage='local'):
@@ -2076,6 +2230,77 @@ class VerdictTests(TestCase):
 
         self.assertEqual([cell['module'] for cell in verdict['cells']], ['headers'])
         self.assertEqual(verdict['reasons'], ['미해결 발견 1건 (보통 1)'])
+
+    def test_보통_이상_규칙을_확인하지_못한_칸이_있으면_불가다(self):
+        web = self.prod_web()
+        group = self.unchecked(('csp-missing', 'medium'), ('nosniff-missing', 'low'))
+        self.make_run('headers', target=web, unchecked=[group])
+
+        verdict = self.verdict('prod')
+
+        self.assertEqual(verdict['status'], 'blocked')
+        self.assertEqual(verdict['reasons'], ['보통 이상 규칙을 확인하지 못한 칸 1개: 운영 웹 · 보안 헤더'])
+        self.assertEqual(verdict['warnings'], [])
+        # 화면의 '일부 확인 못 함' 표시에 쓴다.
+        self.assertEqual(verdict['cells'][0]['unchecked'], [group])
+
+    def test_낮음_정보_규칙만_확인하지_못했으면_경고만_보여_준다(self):
+        web = self.prod_web()
+        self.make_run('headers', target=web, unchecked=[self.unchecked(('nosniff-missing', 'low'), ('api-cache-allowed', 'info'))])
+
+        verdict = self.verdict('prod')
+
+        self.assertEqual(verdict['status'], 'passed')
+        self.assertEqual(
+            verdict['warnings'], ['참고: 낮음·정보 규칙만 확인하지 못한 칸 1개는 배포를 막지 않습니다: 운영 웹 · 보안 헤더'],
+        )
+
+    def test_오탐_위험_수용으로_정한_규칙은_확인하지_못해도_막지_않는다(self):
+        web = self.prod_web()
+        group = self.unchecked(('csp-missing', 'medium'), ('clickjacking-missing', 'medium'))
+        self.make_run('headers', target=web, unchecked=[group])
+        self.finding(Finding.Severity.MEDIUM, Finding.Status.RISK_ACCEPTED, 'headers', web, rule_id='csp-missing')
+        self.assertEqual(self.verdict('prod')['status'], 'blocked')
+
+        self.finding(Finding.Severity.MEDIUM, Finding.Status.FALSE_POSITIVE, 'headers', web, rule_id='clickjacking-missing')
+        verdict = self.verdict('prod')
+
+        self.assertEqual(verdict['status'], 'passed')
+        self.assertEqual(verdict['warnings'], [])
+        # 확인하지 못한 것은 사실이라 칸에는 그대로 보여 준다.
+        self.assertEqual(verdict['cells'][0]['unchecked'], [group])
+
+    def test_다른_대상에서_정한_오탐은_이_대상의_판정에_쓰지_않는다(self):
+        web = self.prod_web()
+        other = Target.objects.create(
+            project=self.project, name='관리자 웹', kind='domain', environment='prod', config={'url': 'https://admin.example.com'},
+        )
+        self.make_run('headers', target=web, unchecked=[self.unchecked(('csp-missing', 'medium'))])
+        self.make_run('headers', target=other)
+        self.finding(Finding.Severity.MEDIUM, Finding.Status.FALSE_POSITIVE, 'headers', other, rule_id='csp-missing')
+
+        self.assertEqual(
+            self.verdict('prod')['reasons'], ['보통 이상 규칙을 확인하지 못한 칸 1개: 운영 웹 · 보안 헤더'],
+        )
+
+    def test_다른_이유로_막힌_칸도_확인하지_못한_이유를_함께_적는다(self):
+        web = self.prod_web()
+        self.make_run('headers', target=web, days_ago=8, unchecked=[self.unchecked(('csp-missing', 'medium'))])
+
+        self.assertEqual(self.verdict('prod')['reasons'], [
+            '결과가 7일 지난 칸 1개: 운영 웹 · 보안 헤더',
+            '보통 이상 규칙을 확인하지 못한 칸 1개: 운영 웹 · 보안 헤더',
+        ])
+
+    def test_판정은_칸의_최신_결과에서_확인하지_못한_규칙만_본다(self):
+        web = self.prod_web()
+        self.make_run('headers', target=web, days_ago=2, unchecked=[self.unchecked(('csp-missing', 'medium'))])
+        self.make_run('headers', target=web, days_ago=1)
+
+        verdict = self.verdict('prod')
+
+        self.assertEqual(verdict['status'], 'passed')
+        self.assertEqual(verdict['cells'][0]['unchecked'], [])
 
     def test_목록용_요약은_단계별_결과만_담는다(self):
         self.pass_all()
