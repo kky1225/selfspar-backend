@@ -4,6 +4,9 @@ name: selfspar-backend
 services:
   db:
     image: postgres:18
+    # 모든 서비스에 같은 값을 준다: 컨테이너가 꺼지거나 노트북(Docker)을 다시 켜면 저절로 다시 뜬다.
+    # 그래야 매일 도는 자동 점검을 놓치지 않는다. docker compose stop으로 직접 멈춘 것은 다시 띄우지 않는다.
+    restart: unless-stopped
     env_file: .env
     volumes:
       # PostgreSQL 18 이미지는 /var/lib/postgresql 아래에 데이터를 둔다.
@@ -18,6 +21,7 @@ services:
   # 점검 요청을 web에서 worker로 넘기는 우편함. web과 worker만 접속한다(ports 없음).
   redis:
     image: redis:8
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -32,6 +36,7 @@ services:
       args:
         # 로컬 개발이라 개발용 의존성(dev 그룹)도 설치한다.
         UV_NO_DEV: "false"
+    restart: unless-stopped
     # runserver는 코드가 바뀌면 스스로 다시 읽는다.
     command: python manage.py runserver 0.0.0.0:8000
     env_file: .env
@@ -56,6 +61,7 @@ services:
       target: worker
       args:
         UV_NO_DEV: "false"
+    restart: unless-stopped
     # Celery는 스스로 코드를 다시 읽지 않아서, watchfiles가 .py 파일 변경을 감지하면 worker를 다시 띄운다(cookiecutter-django와 같은 방식).
     # 다시 띄울 때 실행 중이던 점검은 중단된다. 로컬 개발용이다.
     command: ["watchfiles", "--filter", "python", "celery.__main__.main", "--args", "-A config worker --loglevel=info --concurrency=2"]
@@ -84,6 +90,7 @@ services:
       target: web
       args:
         UV_NO_DEV: "false"
+    restart: unless-stopped
     # 스케줄(settings.py의 CELERY_BEAT_SCHEDULE)을 고치면 다시 읽도록 worker처럼 watchfiles로 띄운다.
     # 마지막 실행 시각을 적는 파일은 코드 폴더(/app)가 아니라 /tmp에 둔다.
     command: ["watchfiles", "--filter", "python", "celery.__main__.main", "--args", "-A config beat --loglevel=info --schedule /tmp/celerybeat-schedule"]
