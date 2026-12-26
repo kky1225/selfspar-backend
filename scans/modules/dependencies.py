@@ -1,10 +1,13 @@
 """의존성 취약점 점검. trivy로 저장소의 잠금 파일(package-lock.json, gradle.lockfile, uv.lock 등)을 읽어
 알려진 취약점(CVE)이 있는 라이브러리 버전을 찾는다."""
+import fcntl
 import hashlib
 import json
 import os
 import tempfile
+import time
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 from django.conf import settings
@@ -12,7 +15,7 @@ from django.conf import settings
 from findings.models import Finding
 from projects.models import Target
 
-from .base import FindingData, ModuleResult, ScanError, ScanModule, last_lines
+from .base import Cancelled, FindingData, ModuleResult, ScanError, ScanModule, last_lines
 
 # trivy가 읽는 잠금 파일(정확한 버전이 적힌 파일). 이 중 하나도 없으면 점검할 것이 없다.
 # https://trivy.dev/latest/docs/coverage/language/
@@ -26,6 +29,37 @@ NPM_LOCKS = {'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock
 PYTHON_LOCKS = {'uv.lock', 'poetry.lock', 'Pipfile.lock', 'requirements.txt'}
 # 저장 칸 길이(Finding.fingerprint, location)
 FIELD_LIMIT = 500
+# trivy 오류 출력에 이 문구가 있으면 잠시 뒤 다시 하면 될 수 있는 일시적 실패로 본다(0.76.2에서 확인한 문구).
+RETRYABLE_ERRORS = (
+    # 취약점 DB를 내려받지 못함(인터넷 끊김, 내려받는 서버 오류)
+    'failed to download vulnerability DB',
+    # trivy에 준 제한 시간(--timeout)을 넘김
+    'context deadline exceeded',
+)
+# 다른 점검이 trivy를 다 쓰기를 기다리며 다시 확인하는 간격(초)
+LOCK_CHECK_INTERVAL = 1
+
+
+@contextmanager
+def trivy_lock(cache_dir, cancelled):
+    """trivy를 한 번에 하나만 돌린다. worker는 점검을 2개씩 돌리는데 trivy들은 취약점 DB 폴더 하나를 함께 쓴다.
+    trivy는 DB를 새로 받을 때 DB 폴더를 지우고 몇 초에 걸쳐 다시 쓰므로, 그 사이 시작한 다른 trivy는 쓰다 만 DB를 읽고 죽는다(0.76.2에서 확인).
+    잠금은 파일에 건다(flock). 잠금 파일을 연 프로세스가 모두 끝나면 운영체제가 풀어 줘서, worker가 죽어도 잠긴 채로 남지 않는다.
+    돌려주는 파일 번호를 trivy에도 물려준다. worker만 죽고 trivy가 남아 DB를 쓰고 있으면 그 trivy가 끝날 때까지 잠금이 유지된다.
+    앞 점검은 제한 시간 안에 끝나고, worker 없이 남은 trivy도 trivy에 준 제한 시간(--timeout)이 지나면 끝나므로
+    기다리는 시간은 따로 제한하지 않는다. 기다리는 동안에도 취소를 확인하고 신호를 남긴다."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with open(cache_dir / 'selfspar.lock', 'w') as lock_file:
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if cancelled():
+                    raise Cancelled()
+                time.sleep(LOCK_CHECK_INTERVAL)
+        # with를 나가면서 파일을 닫으면 잠금도 풀린다.
+        yield lock_file.fileno()
 
 
 class DependenciesModule(ScanModule):
@@ -69,7 +103,8 @@ class DependenciesModule(ScanModule):
             raise ScanError('의존성 잠금 파일(package-lock.json, gradle.lockfile, uv.lock 등)을 찾지 못했습니다.')
 
         cache_dir = str(settings.SELFSPAR_TRIVY_CACHE_DIR)
-        with tempfile.TemporaryDirectory() as workdir:
+        # 버전에 적는 취약점 DB 날짜도 잠근 동안 읽는다. 풀고 나서 읽으면 다른 점검이 새로 받은 DB의 날짜가 적힐 수 있다.
+        with trivy_lock(settings.SELFSPAR_TRIVY_CACHE_DIR, cancelled) as lock_fd, tempfile.TemporaryDirectory() as workdir:
             report = Path(workdir) / 'report.json'
             result = self.run_command([
                 'trivy', 'fs', path,
@@ -84,10 +119,15 @@ class DependenciesModule(ScanModule):
                 '--disable-telemetry',
                 '--skip-version-check',
                 '--quiet',
-            ], cancelled)
+            ], cancelled, pass_fds=(lock_fd,))
             if result.returncode != 0:
-                raise ScanError(f'trivy 실행에 실패했습니다. {last_lines(result.stderr)}')
+                error = result.stderr.decode(errors='replace')
+                raise ScanError(
+                    f'trivy 실행에 실패했습니다. {last_lines(result.stderr)}',
+                    retryable=any(message in error for message in RETRYABLE_ERRORS),
+                )
             raw_output = report.read_bytes()
+            tool_version = self.tool_version(cache_dir, cancelled)
 
         try:
             data = json.loads(raw_output)
@@ -95,7 +135,7 @@ class DependenciesModule(ScanModule):
             raise ScanError('trivy 결과 파일을 읽지 못했습니다.')
 
         return ModuleResult(
-            tool_version=self.tool_version(cache_dir, cancelled),
+            tool_version=tool_version,
             raw_output=raw_output,
             findings=[
                 self.to_finding(result['Target'], vuln)

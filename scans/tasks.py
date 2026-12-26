@@ -5,11 +5,13 @@ from datetime import timedelta
 
 from celery import shared_task
 from django.conf import settings
-from django.db import close_old_connections, connection, transaction
+from django.db import IntegrityError, close_old_connections, connection, transaction
 from django.utils import timezone
 
 from findings.models import Finding, FindingEvent
+from projects.models import Project
 
+from . import daily
 from .models import ModuleRun, Scan
 from .modules import MODULES_BY_KEY
 from .modules.base import Cancelled, ScanError
@@ -25,8 +27,9 @@ WORKER_LOST = 'worker가 응답하지 않아 이 칸을 끝내지 못했습니�
 # Airflow도 작업의 신호가 5분 동안 끊기면 멈춘 작업(좀비)으로 보고 실패 처리한다.
 STALE_AFTER = timedelta(minutes=5)
 # 대기인 점검이 이만큼 지나도 시작되지 않으면 실행 요청이 사라진 것으로 보고 취소한다(예: redis를 다시 만듦).
-# 정상 대기는 길어야 몇십 분이다. 프로젝트마다 대기 점검은 하나이고 worker가 2개씩 돌리므로, 가장 늦은 점검의 대기는
-# (프로젝트 수 / 2 - 1) × 점검 하나의 시간이다. 예: 프로젝트 20개를 한꺼번에 넣어도 점검 하나가 13분 안에 끝나면 넘지 않는다.
+# 정상 대기는 길어야 몇십 분이다. 프로젝트마다 대기 점검은 하나다. 매일 자동 점검은 모든 프로젝트가 한꺼번에 들어오는데,
+# worker가 2개씩 꺼내도 trivy는 한 번에 하나만 돌아서(dependencies.trivy_lock) 가장 늦은 점검은 앞선 점검들의 저장소 수만큼 trivy가 도는 시간을 기다린다.
+# 예: 저장소가 하나씩인 프로젝트 20개를 한꺼번에 넣어도 trivy가 한 번에 6분 안에 끝나면 넘지 않는다(보통은 몇 초에서 몇십 초다).
 # 하루보다 짧아야 매일 도는 점검이 갇혀도 다음 날 점검을 막지 않는다.
 QUEUED_EXPIRES = timedelta(hours=2)
 # 어느 칸도 가리키지 않는 원본 결과 파일이라도 이만큼 지나야 지운다. 칸은 파일을 먼저 쓰고 결과를 저장하면서 경로를 적어서,
@@ -38,6 +41,79 @@ RAW_OUTPUT_FILE = re.compile(r'(run|task)-\d+-[\w-]+\.json')
 
 # 점검은 web의 취소 요청(ScanCancelApi)과 동시에 바뀔 수 있다. 그래서 상태는 읽고 나서 저장하지 않고,
 # "아직 그 상태일 때만 바꾼다"는 조건을 붙인 UPDATE 한 번으로 바꾼다. 바뀐 줄이 0이면 그 사이 취소된 것이다.
+
+
+class AlreadyRunning(Exception):
+    """프로젝트에 끝나지 않은 점검이 이미 있어서 새 점검을 만들지 못했을 때"""
+
+
+class SendFailed(Exception):
+    """점검을 worker에 보내지 못했을 때(예: Redis가 꺼져 있음). 만든 점검은 이미 지웠다."""
+
+
+def create_scan(project, pairs, source_scan=None, trigger=Scan.Trigger.MANUAL):
+    """점검과 그 칸들을 만든다. pairs는 (대상, 모듈 key) 목록이다. 끝나지 않은 점검이 있으면 AlreadyRunning을 일으킨다.
+    화면의 점검 시작(ScanListCreateApi)과 매일 자동 점검(start_daily_scans)이 함께 쓴다.
+    실행은 따로 send_scan으로 요청한다. 만든 것이 DB에 확정(커밋)되기 전에 보내면 worker가 점검을 찾지 못하기 때문이다."""
+    try:
+        # 점검과 모듈 실행들을 한 번에 저장한다. 중간에 실패하면 둘 다 저장하지 않는다(@Transactional과 같다).
+        with transaction.atomic():
+            scan = Scan.objects.create(project=project, source_scan=source_scan, trigger=trigger)
+            ModuleRun.objects.bulk_create(
+                ModuleRun(scan=scan, target=target, module=module_key) for target, module_key in pairs
+            )
+    except IntegrityError as e:
+        # 부르는 쪽이 진행 중인 점검이 없는 것을 확인한 뒤에 다른 요청이 먼저 점검을 만든 경우. DB 제약이 막아 준다.
+        raise AlreadyRunning() from e
+    return scan
+
+
+def send_scan(scan):
+    """만든 점검을 실행하라고 worker에 요청한다. 보내지 못하면 점검을 지우고 SendFailed를 일으킨다."""
+    try:
+        run_scan.delay(scan.pk)
+    except Exception as e:
+        # Redis에 넣지 못하면 아무도 실행하지 않는 점검이 '대기'로 남아 다음 점검을 막는다. 만든 것을 지운다.
+        logger.exception('점검 #%s를 worker에 보내지 못함', scan.pk)
+        scan.delete()
+        raise SendFailed() from e
+
+
+@shared_task
+def start_daily_scans():
+    """오늘 할 자동 의존성 점검이 남은 프로젝트마다 점검을 시작한다. Celery beat가 10분마다 부른다(settings.CELERY_BEAT_SCHEDULE).
+    무엇을 언제 점검하는지는 daily.py에 있다."""
+    for project_id in list(Project.objects.order_by('pk').values_list('pk', flat=True)):
+        try:
+            start_daily_scan(project_id)
+        except Exception:
+            # 한 프로젝트에서 오류가 나도 나머지 프로젝트는 계속한다. 이 프로젝트는 10분 뒤에 다시 확인한다.
+            logger.exception('프로젝트 #%s의 자동 점검을 시작하지 못함', project_id)
+            reset_broken_connection()
+
+
+def start_daily_scan(project_id):
+    with transaction.atomic():
+        # 프로젝트 줄을 잠가서, 확인 작업이 겹쳐 돌아도 한 번에 하나만 확인하고 만든다. 뒤에 온 쪽은 앞에서 만든 점검을 보고 건너뛴다.
+        # DB 제약(진행 중인 점검은 하나)만으로는 부족하다. 앞에서 만든 점검이 금방 끝나면 뒤에 온 쪽도 만들 수 있기 때문이다.
+        # no_key=True: 다른 곳에서 이 프로젝트에 점검·대상을 추가하는 것은 막지 않는 약한 잠금(FOR NO KEY UPDATE)이다.
+        project = Project.objects.select_for_update(no_key=True).filter(pk=project_id).first()
+        if project is None or project.scans.filter(status__in=Scan.ACTIVE).exists():
+            return
+        targets = daily.due_targets(project, timezone.now())
+        if not targets:
+            return
+        try:
+            scan = create_scan(project, [(target, daily.MODULE) for target in targets], trigger=Scan.Trigger.AUTO)
+        except AlreadyRunning:
+            # 그 사이 사용자가 점검을 시작했다. 10분 뒤에 그 결과를 보고 다시 정한다.
+            return
+    try:
+        send_scan(scan)
+    except SendFailed:
+        # 로그는 send_scan이 남겼다. 점검을 지웠으므로 시도한 횟수에 들어가지 않고, 10분 뒤에 다시 한다.
+        return
+    logger.info('프로젝트 #%s의 자동 점검 #%s를 시작함(대상 %s개)', project_id, scan.pk, len(targets))
 
 
 @shared_task
@@ -79,10 +155,10 @@ def reset_broken_connection():
         close_old_connections()
 
 
-def fail_unfinished(runs, error_message=RUNNER_ERROR):
+def fail_unfinished(runs, error_message=RUNNER_ERROR, retryable=False):
     """끝나지 않은 칸(대기, 실행 중)을 실패 처리한다. 이미 끝났거나 취소된 칸은 그대로 둔다."""
     runs.filter(status__in=ModuleRun.ACTIVE).update(
-        status=ModuleRun.Status.FAILED, error_message=error_message, finished_at=timezone.now(),
+        status=ModuleRun.Status.FAILED, error_message=error_message, retryable=retryable, finished_at=timezone.now(),
     )
 
 
@@ -104,7 +180,7 @@ def cleanup_stale_scans():
             if Scan.objects.filter(pk=scan_id, status=Scan.Status.RUNNING, heartbeat_at__lt=cutoff).update(
                 status=Scan.Status.DONE, finished_at=now,
             ):
-                fail_unfinished(ModuleRun.objects.filter(scan_id=scan_id), WORKER_LOST)
+                fail_unfinished(ModuleRun.objects.filter(scan_id=scan_id), WORKER_LOST, retryable=True)
                 logger.warning('점검 #%s는 worker 신호가 %s 넘게 없어서 정리함', scan_id, STALE_AFTER)
 
     for scan_id in Scan.objects.filter(
@@ -114,7 +190,8 @@ def cleanup_stale_scans():
         with transaction.atomic():
             scan = Scan.objects.select_for_update().filter(pk=scan_id, status=Scan.Status.QUEUED).first()
             if scan:
-                scan.cancel()
+                # 사용자가 그만두라고 한 것이 아니므로, 자동 점검이면 나중에 다시 해 볼 수 있게 표시한다.
+                scan.cancel(retryable=True)
                 logger.warning('점검 #%s는 %s 넘게 시작되지 않아서 취소함', scan_id, QUEUED_EXPIRES)
 
 
@@ -200,7 +277,7 @@ def run_module(run):
     except Cancelled:
         return
     except ScanError as e:
-        finish(run, status=ModuleRun.Status.FAILED, error_message=str(e))
+        finish(run, status=ModuleRun.Status.FAILED, error_message=str(e), retryable=e.retryable)
         return
     except Exception:
         # 코드 버그 같은 예상하지 못한 오류. 자세한 내용은 worker 로그에 남기고 화면에는 짧게 보여 준다.

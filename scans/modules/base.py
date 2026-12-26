@@ -12,7 +12,13 @@ STOP_GRACE = 5
 
 
 class ScanError(Exception):
-    """도구를 실행하지 못했거나 결과를 읽지 못했을 때. 그 칸은 '실패'가 되고 이 문구가 오류 내용으로 남는다."""
+    """도구를 실행하지 못했거나 결과를 읽지 못했을 때. 그 칸은 '실패'가 되고 이 문구가 오류 내용으로 남는다.
+    retryable은 잠시 뒤 다시 하면 될 수도 있는 일시적 실패(예: 내려받기 실패, 시간 초과)인지다. 자동 점검이 다시 해 볼지 정할 때 본다.
+    사람이 고쳐야 하는 실패(예: 잠금 파일 없음)는 다시 해도 같으므로 기본값은 False다."""
+
+    def __init__(self, message, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class Cancelled(Exception):
@@ -73,13 +79,16 @@ class ScanModule:
         중간중간 cancelled()를 불러야 한다. 5분 넘게 부르지 않으면 worker가 멈춘 것으로 보고 칸을 실패로 정리한다."""
         raise NotImplementedError
 
-    def run_command(self, args, cancelled):
+    def run_command(self, args, cancelled, pass_fds=()):
         """도구를 실행한다. 셸을 거치지 않고 인자 목록을 그대로 넘겨서, 경로에 특수문자가 있어도 명령이 바뀌지 않는다.
-        도구가 도는 동안 잠시마다 취소되었는지 확인하고, 취소되었거나 제한 시간을 넘기면 도구를 멈춘다."""
+        도구가 도는 동안 잠시마다 취소되었는지 확인하고, 취소되었거나 제한 시간을 넘기면 도구를 멈춘다.
+        pass_fds는 도구에도 열린 채로 물려줄 파일(번호)이다. 보통은 필요 없다."""
         try:
             # start_new_session: 도구를 새 프로세스 그룹으로 띄운다. 멈출 때 도구가 띄운 하위 프로세스(예: gitleaks가 부르는 git)까지
             # 그룹째로 멈추기 위해서다. 하위 프로세스가 남아 출력 통로를 쥐고 있으면 결과를 기다리는 쪽이 끝나지 않는다.
-            process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            process = subprocess.Popen(
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds,
+            )
         except FileNotFoundError:
             raise ScanError(f'점검 도구가 설치되어 있지 않습니다: {args[0]}')
 
@@ -96,7 +105,7 @@ class ScanModule:
                     if cancelled():
                         raise Cancelled()
                     if time.monotonic() >= deadline:
-                        raise ScanError(f'제한 시간({self.timeout // 60}분)을 넘겨 중단했습니다.')
+                        raise ScanError(f'제한 시간({self.timeout // 60}분)을 넘겨 중단했습니다.', retryable=True)
             except BaseException:
                 # 취소·제한 시간뿐 아니라 취소 확인 중 DB 오류 같은 예외로 나갈 때도 도구를 멈춘다.
                 # 멈추지 않으면 with를 나갈 때 도구가 스스로 끝날 때까지 시간 제한 없이 기다린다.

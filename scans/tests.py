@@ -1,3 +1,4 @@
+import fcntl
 import json
 import logging
 import os
@@ -6,30 +7,33 @@ import ssl
 import string
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import tempfile
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import httpx
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db import DatabaseError, IntegrityError, transaction
-from django.test import Client, TestCase, override_settings
+from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from findings.models import Finding
 from projects.models import Project, Target
 
+from .daily import due_targets
 from .models import ModuleRun, Scan
 from .modules import MODULES_BY_KEY
 from .modules.base import Cancelled, FindingData, ModuleResult, ScanError, ScanModule, never_cancelled
-from .modules.dependencies import DependenciesModule
+from .modules.dependencies import DependenciesModule, trivy_lock
 from .modules.headers import HeadersModule, page_location
 from .modules.secrets import SecretsModule
 from . import tasks, verdicts
@@ -56,7 +60,7 @@ class ScanApiTestCase(TestCase):
         self.repo = make_target(self.project, '로컬', 'repo')
         self.api = make_target(self.project, '관리자', 'api')
         # 테스트에서는 Redis에 실제로 보내지 않는다. 보내려고 했는지만 확인한다.
-        patcher = patch('scans.api_views.run_scan')
+        patcher = patch('scans.tasks.run_scan')
         self.run_scan = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -95,6 +99,11 @@ class ScanCreateApiTests(ScanApiTestCase):
 
         self.run_scan.delay.assert_called_once_with(Scan.objects.get().pk)
 
+    def test_화면에서_시작한_점검은_직접_실행이다(self):
+        self.start()
+
+        self.assertEqual(Scan.objects.get().trigger, Scan.Trigger.MANUAL)
+
     def test_실행_중인_점검이_있으면_409이고_새로_만들지_않는다(self):
         for active in Scan.ACTIVE:
             with self.subTest(status=active):
@@ -131,7 +140,7 @@ class ScanCreateApiTests(ScanApiTestCase):
     def test_worker에_보내지_못하면_503이고_점검을_남기지_않는다(self):
         self.run_scan.delay.side_effect = OSError('redis 연결 실패')
 
-        with self.assertLogs('scans.api_views', 'ERROR'):
+        with self.assertLogs('scans.tasks', 'ERROR'):
             response = self.start()
 
         self.assertEqual(response.status_code, 503)
@@ -307,6 +316,15 @@ class ScanCancelApiTests(ScanApiTestCase):
             self.running_run.pk: ModuleRun.Status.CANCELLED,
             self.queued_run.pk: ModuleRun.Status.CANCELLED,
         })
+
+    def test_취소한_점검의_칸은_모두_다시_해_볼_칸이_아니다(self):
+        # 취소하기 전에 일시적 실패로 끝난 칸도 마찬가지다. 사용자가 점검 전체를 그만두라고 했기 때문이다.
+        scan = self.make_scan()
+        ModuleRun.objects.filter(pk=self.done_run.pk).update(status=ModuleRun.Status.FAILED, retryable=True)
+
+        self.cancel(scan)
+
+        self.assertEqual(set(scan.runs.values_list('retryable', flat=True)), {False})
 
     def test_대기_중인_점검도_취소할_수_있다(self):
         self.assertEqual(self.cancel(self.make_scan(Scan.Status.QUEUED)).status_code, 200)
@@ -548,6 +566,16 @@ class RunScanTests(TestCase):
         self.assertEqual(run.status, ModuleRun.Status.FAILED)
         self.assertEqual(run.error_message, '저장소 폴더를 찾을 수 없습니다')
         self.assertEqual(run.raw_output_path, '')
+        self.assertFalse(run.retryable)
+
+    def test_일시적_실패면_다시_해_볼_만하다고_남긴다(self):
+        MODULES_BY_KEY['scan_error'].error = ScanError('제한 시간을 넘겨 중단했습니다.', retryable=True)
+        run = self.make_run('scan_error')
+
+        run_scan(self.scan.pk)
+
+        run.refresh_from_db()
+        self.assertEqual((run.status, run.retryable), (ModuleRun.Status.FAILED, True))
 
     def test_예상하지_못한_오류도_실패로_남기고_자세한_내용은_로그에_쓴다(self):
         run = self.make_run('crash')
@@ -832,6 +860,8 @@ class CleanupStaleScansTests(TestCase):
         self.assert_status(done, ModuleRun.Status.PASSED, '')
         self.assert_status(running, ModuleRun.Status.FAILED, tasks.WORKER_LOST)
         self.assert_status(queued, ModuleRun.Status.FAILED, tasks.WORKER_LOST)
+        # worker가 끊긴 것은 일시적 실패다. 이미 끝난 칸은 그대로 둔다.
+        self.assertEqual((done.retryable, running.retryable, queued.retryable), (False, True, True))
 
     def test_신호가_최근에_있으면_그대로_둔다(self):
         scan = self.make_scan(heartbeat_at=self.recently)
@@ -904,6 +934,8 @@ class CleanupStaleScansTests(TestCase):
         self.assert_status(scan, Scan.Status.CANCELLED)
         self.assertIsNotNone(scan.finished_at)
         self.assert_status(queued, ModuleRun.Status.CANCELLED)
+        # 사용자가 취소한 것과 달리, 자동 점검이 다시 해 볼 수 있다.
+        self.assertTrue(queued.retryable)
 
     def test_2시간이_안_된_대기_점검은_그대로_둔다(self):
         scan = self.make_scan(status=Scan.Status.QUEUED, created_at=timezone.now() - timedelta(hours=1, minutes=59))
@@ -1129,6 +1161,283 @@ class BeatScheduleTests(TestCase):
         self.assertEqual(entry['schedule'], 24 * 60 * 60.0)
         self.assertEqual(entry['options']['expires'], 60 * 60)
 
+    def test_자동_점검_확인을_10분마다_실행하도록_등록되어_있다(self):
+        entry = settings.CELERY_BEAT_SCHEDULE['start-daily-scans']
+        self.assertEqual(entry['task'], tasks.start_daily_scans.name)
+        self.assertEqual(entry['schedule'], 10 * 60.0)
+        self.assertEqual(entry['options']['expires'], 10 * 60)
+
+
+SEOUL = ZoneInfo('Asia/Seoul')
+
+
+def seoul(hour, minute=0, day=24):
+    """2026년 12월의 한국 시각"""
+    return datetime(2026, 12, day, hour, minute, tzinfo=SEOUL)
+
+
+def frozen(now):
+    """지금 시각을 정해 둔 시각으로 바꾼다. 만들 때 자동으로 들어가는 created_at도 이 시각이 된다."""
+    return patch('django.utils.timezone.now', return_value=now)
+
+
+class StartDailyScansTests(TestCase):
+    """매일 자동 의존성 점검(start_daily_scans). beat가 부른 시각을 바꿔 가며 확인한다."""
+
+    def setUp(self):
+        self.project = Project.objects.create(name='karaoke')
+        self.repo = make_target(self.project, '백엔드')
+        patcher = patch('scans.tasks.run_scan')
+        self.run_scan = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def check(self, now):
+        """그 시각에 확인 작업을 돌리고, 새로 만든 점검들을 돌려준다."""
+        before = set(Scan.objects.values_list('pk', flat=True))
+        with frozen(now):
+            tasks.start_daily_scans()
+        return list(Scan.objects.exclude(pk__in=before).order_by('pk'))
+
+    def finish(self, scan, now, status=ModuleRun.Status.PASSED, **fields):
+        """worker가 점검을 끝낸 것처럼 바꾼다."""
+        scan.runs.update(status=status, finished_at=now, **fields)
+        Scan.objects.filter(pk=scan.pk).update(status=Scan.Status.DONE, finished_at=now)
+
+    def make_scan(self, now, module='dependencies', trigger=Scan.Trigger.MANUAL):
+        with frozen(now):
+            scan = Scan.objects.create(project=self.project, trigger=trigger)
+        ModuleRun.objects.create(scan=scan, target=self.repo, module=module)
+        return scan
+
+    def test_10시가_되면_의존성_칸만_있는_자동_점검을_시작한다(self):
+        make_target(self.project, 'API', 'api')
+
+        self.assertEqual(self.check(seoul(9, 59)), [])
+        [scan] = self.check(seoul(10))
+
+        self.assertEqual((scan.trigger, scan.status, scan.source_scan), (Scan.Trigger.AUTO, Scan.Status.QUEUED, None))
+        self.assertEqual(list(scan.runs.values_list('target', 'module')), [(self.repo.pk, 'dependencies')])
+        self.run_scan.delay.assert_called_once_with(scan.pk)
+
+    def test_저장소가_여러_개여도_프로젝트마다_점검은_하나다(self):
+        front = make_target(self.project, '프론트')
+        other = Project.objects.create(name='investfeed')
+        other_repo = make_target(other)
+
+        scans = self.check(seoul(10))
+
+        self.assertEqual(
+            {scan.project_id: list(scan.runs.values_list('target', flat=True)) for scan in scans},
+            {self.project.pk: [self.repo.pk, front.pk], other.pk: [other_repo.pk]},
+        )
+
+    def test_저장소_대상이_없는_프로젝트는_기록_없이_건너뛴다(self):
+        self.repo.delete()
+        make_target(self.project, 'API', 'api')
+
+        self.assertEqual(self.check(seoul(10)), [])
+
+    def test_며칠_놓쳤어도_한_번만_한다(self):
+        self.finish(self.make_scan(seoul(10, day=19)), seoul(10, 1, day=19))
+
+        [scan] = self.check(seoul(15))
+        self.finish(scan, seoul(15, 1))
+
+        self.assertEqual(self.check(seoul(15, 10)), [])
+        self.assertEqual(self.check(seoul(23, 50)), [])
+        self.assertEqual(len(self.check(seoul(10, day=25))), 1)
+
+    def test_오늘_0시_뒤에_나온_결과가_있으면_직접_실행한_것이라도_하지_않는다(self):
+        for status in (ModuleRun.Status.PASSED, ModuleRun.Status.FOUND):
+            with self.subTest(status=status):
+                Scan.objects.all().delete()
+                self.finish(self.make_scan(seoul(0, 0)), seoul(0, 0), status)
+
+                self.assertEqual(self.check(seoul(10)), [])
+
+    def test_어제_나온_결과와_오늘_직접_실행해_실패한_결과는_치지_않는다(self):
+        self.finish(self.make_scan(seoul(23, 50, day=23)), seoul(23, 59, day=23))
+        self.finish(self.make_scan(seoul(9)), seoul(9, 1), ModuleRun.Status.FAILED)
+
+        self.assertEqual(len(self.check(seoul(10))), 1)
+
+    def test_결과가_이미_있는_저장소는_빼고_점검한다(self):
+        front = make_target(self.project, '프론트')
+        self.finish(self.make_scan(seoul(9)), seoul(9, 1))
+
+        [scan] = self.check(seoul(10))
+
+        self.assertEqual(list(scan.runs.values_list('target', flat=True)), [front.pk])
+
+    def test_진행_중인_점검이_있으면_끝난_뒤에_다시_본다(self):
+        for module, expected in [('dependencies', 0), ('secrets', 1)]:
+            with self.subTest(module=module):
+                Scan.objects.all().delete()
+                manual = self.make_scan(seoul(9, 55), module)
+                self.assertEqual(self.check(seoul(10)), [])
+
+                self.finish(manual, seoul(10, 5))
+
+                # 그 점검이 의존성 결과를 냈으면 자동 점검은 필요 없다.
+                self.assertEqual(len(self.check(seoul(10, 10))), expected)
+
+    def test_확인하는_사이_사용자가_점검을_시작하면_물러난다(self):
+        def user_starts(project, now):
+            self.make_scan(now)
+            return [self.repo]
+
+        with patch('scans.daily.due_targets', user_starts):
+            [scan] = self.check(seoul(10))
+
+        self.assertEqual(scan.trigger, Scan.Trigger.MANUAL)
+        self.run_scan.delay.assert_not_called()
+
+    def test_일시적_실패는_1시간_간격으로_하루_3번까지_시도한다(self):
+        [first] = self.check(seoul(10))
+        self.finish(first, seoul(10, 5), ModuleRun.Status.FAILED, retryable=True)
+        self.assertEqual(self.check(seoul(11, 4)), [])
+
+        [second] = self.check(seoul(11, 5))
+        self.finish(second, seoul(11, 10), ModuleRun.Status.FAILED, retryable=True)
+        [third] = self.check(seoul(12, 10))
+        self.finish(third, seoul(12, 15), ModuleRun.Status.FAILED, retryable=True)
+
+        self.assertEqual(self.check(seoul(13, 20)), [])
+        # 다음 날에는 다시 처음부터 센다.
+        self.assertEqual(self.check(seoul(9, 50, day=25)), [])
+        self.assertEqual(len(self.check(seoul(10, day=25))), 1)
+
+    def test_다시_시도해_성공하면_더_하지_않는다(self):
+        [first] = self.check(seoul(10))
+        self.finish(first, seoul(10, 5), ModuleRun.Status.FAILED, retryable=True)
+        [second] = self.check(seoul(11, 10))
+        self.finish(second, seoul(11, 15), ModuleRun.Status.FOUND)
+
+        self.assertEqual(self.check(seoul(13)), [])
+
+    def test_일시적_실패한_저장소만_다시_시도한다(self):
+        front = make_target(self.project, '프론트')
+        [first] = self.check(seoul(10))
+        self.finish(first, seoul(10, 5), ModuleRun.Status.FAILED)
+        first.runs.filter(target=front).update(retryable=True)
+
+        [second] = self.check(seoul(11, 10))
+
+        self.assertEqual(list(second.runs.values_list('target', flat=True)), [front.pk])
+
+    def test_잠금_파일이_없는_것_같은_실패는_그날_다시_하지_않는다(self):
+        [scan] = self.check(seoul(10))
+        self.finish(scan, seoul(10, 1), ModuleRun.Status.FAILED)
+
+        self.assertEqual(self.check(seoul(18)), [])
+        self.assertEqual(len(self.check(seoul(10, day=25))), 1)
+
+    def test_사용자가_취소한_자동_점검은_그날_다시_하지_않는다(self):
+        [scan] = self.check(seoul(10))
+        with frozen(seoul(10, 1)):
+            scan.cancel()
+
+        self.assertEqual(self.check(seoul(18)), [])
+        self.assertEqual(len(self.check(seoul(10, day=25))), 1)
+
+    def test_취소한_점검에_없던_저장소도_그날_다시_하지_않는다(self):
+        front = make_target(self.project, '프론트')
+        [first] = self.check(seoul(10))
+        self.finish(first, seoul(10, 5), ModuleRun.Status.FAILED, retryable=True)
+        first.runs.filter(target=front).update(finished_at=seoul(10, 14))
+        # 1시간이 지난 백엔드만 다시 시도하는 중에 사용자가 취소한다.
+        [second] = self.check(seoul(11, 10))
+        self.assertEqual(list(second.runs.values_list('target', flat=True)), [self.repo.pk])
+        with frozen(seoul(11, 11)):
+            second.cancel()
+        make_target(self.project, '나중에 추가한 저장소')
+
+        self.assertEqual(self.check(seoul(11, 20)), [])
+        self.assertEqual(len(self.check(seoul(10, day=25))), 1)
+
+    def test_오래_대기해서_시스템이_취소한_자동_점검은_1시간_뒤에_다시_한다(self):
+        [scan] = self.check(seoul(10))
+        with frozen(seoul(12, 1)), self.assertLogs('scans.tasks', 'WARNING'):
+            tasks.cleanup_stale_scans()
+        scan.refresh_from_db()
+        self.assertEqual(scan.status, Scan.Status.CANCELLED)
+
+        self.assertEqual(self.check(seoul(13)), [])
+        self.assertEqual(len(self.check(seoul(13, 1))), 1)
+
+    def test_사용자가_취소한_직접_실행은_자동_점검을_막지_않는다(self):
+        scan = self.make_scan(seoul(9, 55))
+        with frozen(seoul(9, 56)):
+            scan.cancel()
+
+        self.assertEqual(len(self.check(seoul(10))), 1)
+
+    def test_worker에_보내지_못하면_지우고_다음_확인에서_다시_한다(self):
+        self.run_scan.delay.side_effect = OSError('redis 연결 실패')
+        # 시도한 횟수에 들어가지 않으므로 세 번 넘게 실패해도 계속 다시 한다.
+        for minute in (0, 10, 20, 30):
+            with self.assertLogs('scans.tasks', 'ERROR'):
+                self.assertEqual(self.check(seoul(10, minute)), [])
+
+        self.run_scan.delay.side_effect = None
+        self.assertEqual(len(self.check(seoul(10, 40))), 1)
+
+    def test_한_프로젝트에서_오류가_나도_나머지는_계속한다(self):
+        other = Project.objects.create(name='investfeed')
+        make_target(other)
+
+        def broken(project, now):
+            if project == self.project:
+                raise KeyError('path')
+            return due_targets(project, now)
+
+        with patch('scans.daily.due_targets', broken), self.assertLogs('scans.tasks', 'ERROR'):
+            [scan] = self.check(seoul(10))
+
+        self.assertEqual(scan.project, other)
+
+
+class StartDailyScansOverlapTests(TransactionTestCase):
+    """확인 작업 두 개가 실제로 동시에 도는 경우. 잠금은 연결(스레드)이 둘이어야 확인할 수 있어서, 트랜잭션으로 감싸지 않는 테스트를 쓴다."""
+
+    def test_겹쳐_돌아도_점검은_하나만_만든다(self):
+        project = Project.objects.create(name='karaoke')
+        make_target(project)
+        both_started = threading.Barrier(2)
+        calls = []
+
+        def slow_due_targets(project, now):
+            targets = due_targets(project, now)
+            calls.append(targets)
+            if len(calls) == 2:
+                # 뒤에 온 쪽이 대상을 고른 뒤 만들기 전에, 앞에서 만든 점검이 끝날 시간을 준다.
+                time.sleep(0.5)
+            return targets
+
+        def finish_at_once(scan):
+            # 잠금 파일이 없는 저장소처럼 시작하자마자 실패로 끝난 점검. 진행 중이 아니라서 DB 제약은 새 점검을 막지 않는다.
+            scan.runs.update(status=ModuleRun.Status.FAILED, finished_at=timezone.now())
+            Scan.objects.filter(pk=scan.pk).update(status=Scan.Status.DONE)
+
+        def check():
+            both_started.wait()
+            try:
+                tasks.start_daily_scans()
+            finally:
+                connection.close()
+
+        with (
+            frozen(seoul(10)), patch('scans.daily.due_targets', slow_due_targets),
+            patch('scans.tasks.send_scan', finish_at_once),
+        ):
+            threads = [threading.Thread(target=check) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertEqual(Scan.objects.count(), 1)
+
 
 class RunCommandTests(TestCase):
     """도구 실행과 멈추기. 실제 프로세스를 띄워서 확인한다."""
@@ -1186,8 +1495,17 @@ class RunCommandTests(TestCase):
     def test_제한_시간을_넘기면_멈추고_실패한다(self):
         self.module.timeout = 0.3
 
-        with self.assertRaisesMessage(ScanError, '제한 시간'):
+        with self.assertRaisesMessage(ScanError, '제한 시간') as error:
             self.module.run_command(self.python('import time; time.sleep(30)'), never_cancelled)
+
+        self.assertTrue(error.exception.retryable)
+
+    def test_고른_파일만_도구에_열린_채로_물려준다(self):
+        with tempfile.TemporaryFile() as file:
+            code = self.python(f'import os; os.fstat({file.fileno()})')
+
+            self.assertEqual(self.module.run_command(code, never_cancelled, pass_fds=(file.fileno(),)).returncode, 0)
+            self.assertNotEqual(self.module.run_command(code, never_cancelled).returncode, 0)
 
     def test_없는_도구는_실패한다(self):
         with self.assertRaisesMessage(ScanError, '설치되어 있지 않습니다'):
@@ -1317,8 +1635,15 @@ class DependenciesModuleTests(TestCase):
         self.module = DependenciesModule()
         self.report = TRIVY_NPM_REPORT
         self.commands = []
+        # 실제 취약점 DB 폴더 대신 임시 폴더를 쓴다. 진행 중인 진짜 점검의 trivy 잠금을 기다리지 않게 한다.
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        self.cache_dir = Path(cache.name)
+        settings_patch = override_settings(SELFSPAR_TRIVY_CACHE_DIR=self.cache_dir)
+        settings_patch.enable()
+        self.addCleanup(settings_patch.disable)
 
-    def fake_run_command(self, args, cancelled):
+    def fake_run_command(self, args, cancelled, pass_fds=()):
         """trivy fs는 --output 자리에 결과 파일을 쓰고, trivy version은 버전 JSON을 출력한 것처럼 꾸민다."""
         self.commands.append(args)
         if args[1] == 'fs':
@@ -1358,7 +1683,7 @@ class DependenciesModuleTests(TestCase):
         fs = self.commands[0]
         self.assertEqual(fs[:3], ['trivy', 'fs', str(self.repo)])
         self.assertEqual(fs[fs.index('--scanners') + 1], 'vuln')
-        self.assertEqual(fs[fs.index('--cache-dir') + 1], '/data/trivy-cache')
+        self.assertEqual(fs[fs.index('--cache-dir') + 1], str(self.cache_dir))
         self.assertIn('--disable-telemetry', fs)
         self.assertIn('--skip-version-check', fs)
 
@@ -1449,16 +1774,82 @@ class DependenciesModuleTests(TestCase):
         self.assertEqual(finding.title, 'CVE-2026-0001')
 
     def test_trivy가_실패하면_실패한다(self):
-        def failing(args, cancelled):
+        def failing(args, cancelled, pass_fds=()):
             return subprocess.CompletedProcess(args, 1, b'', b'FATAL failed to download vulnerability DB')
 
         with patch.object(self.module, 'run_command', side_effect=failing):
             with self.assertRaisesMessage(ScanError, 'failed to download vulnerability DB'):
                 self.module.run(Target(kind='repo', config={'path': str(self.repo)}), never_cancelled)
 
-    def test_폴더가_없으면_실패한다(self):
-        with self.assertRaisesMessage(ScanError, '저장소 폴더를 찾을 수 없습니다'):
+    def test_DB_받기_실패와_시간_초과만_다시_해_볼_만한_실패다(self):
+        # 실제 trivy 0.76.2가 낸 오류 문구
+        for stderr, retryable in [
+            (b'FATAL Fatal error run error: init error: DB error: failed to download vulnerability DB: OCI artifact error', True),
+            (b'FATAL Fatal error run error: fs scan error: scan error: context deadline exceeded', True),
+            (b'fatal error: fault [signal SIGSEGV: segmentation violation]', False),
+        ]:
+            with self.subTest(stderr=stderr):
+                result = subprocess.CompletedProcess([], 1, b'', stderr)
+                with patch.object(self.module, 'run_command', return_value=result):
+                    with self.assertRaises(ScanError) as error:
+                        self.module.run(Target(kind='repo', config={'path': str(self.repo)}), never_cancelled)
+
+                self.assertEqual(error.exception.retryable, retryable)
+
+    def test_다른_점검이_trivy를_쓰는_중이면_끝날_때까지_기다린다(self):
+        checks = []
+
+        with open(self.cache_dir / 'selfspar.lock', 'w') as other, patch('scans.modules.dependencies.LOCK_CHECK_INTERVAL', 0):
+            fcntl.flock(other, fcntl.LOCK_EX)
+
+            def cancelled():
+                # 기다리는 동안 취소 확인이 불린다(살아 있다는 신호도 남는다). 두 번째 확인 때 다른 점검이 끝난다.
+                self.assertEqual(self.commands, [])
+                checks.append(1)
+                if len(checks) == 2:
+                    fcntl.flock(other, fcntl.LOCK_UN)
+                return False
+
+            with patch.object(self.module, 'run_command', side_effect=self.fake_run_command):
+                result = self.module.run(Target(kind='repo', config={'path': str(self.repo)}), cancelled)
+
+        self.assertEqual((len(checks), len(result.findings)), (2, 4))
+
+    def test_worker가_죽어도_trivy가_남아_있으면_잠금이_풀리지_않는다(self):
+        with trivy_lock(self.cache_dir, never_cancelled) as lock_fd:
+            # 잠금 파일을 물려받은 trivy 대신 잠시 도는 명령을 띄운다.
+            left_over = subprocess.Popen(['sleep', '30'], pass_fds=(lock_fd,))
+        self.addCleanup(left_over.wait)
+        self.addCleanup(left_over.kill)
+
+        # worker 쪽 파일은 닫혔지만 남은 trivy가 쥐고 있어서, 다음 점검은 기다린다(여기서는 취소될 때까지).
+        with self.assertRaises(Cancelled), trivy_lock(self.cache_dir, lambda: True):
+            pass
+
+        left_over.kill()
+        left_over.wait()
+        with trivy_lock(self.cache_dir, lambda: True):
+            pass
+
+    def test_trivy에_잠금_파일을_물려준다(self):
+        with patch.object(self.module, 'run_command', side_effect=self.fake_run_command) as run_command:
+            self.module.run(Target(kind='repo', config={'path': str(self.repo)}), never_cancelled)
+
+        self.assertEqual(len(run_command.call_args_list[0].kwargs['pass_fds']), 1)
+
+    def test_기다리는_동안_취소되면_trivy를_돌리지_않는다(self):
+        with open(self.cache_dir / 'selfspar.lock', 'w') as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with patch.object(self.module, 'run_command', side_effect=self.fake_run_command), self.assertRaises(Cancelled):
+                self.module.run(Target(kind='repo', config={'path': str(self.repo)}), lambda: True)
+
+        self.assertEqual(self.commands, [])
+
+    def test_폴더가_없으면_실패하고_다시_해_볼_만한_실패가_아니다(self):
+        with self.assertRaisesMessage(ScanError, '저장소 폴더를 찾을 수 없습니다') as error:
             self.module.run(Target(kind='repo', config={'path': '/no/such/repo'}), never_cancelled)
+
+        self.assertFalse(error.exception.retryable)
 
     def test_저장소_대상에만_해당한다(self):
         self.assertTrue(self.module.applies_to(Target(kind='repo')))

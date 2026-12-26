@@ -133,6 +133,12 @@ CELERY_BEAT_SCHEDULE = {
         # worker가 꺼져 있는 동안 쌓인 요청은 worker가 다시 떴을 때 한꺼번에 돌지 않고 버린다. 다음 1분에 다시 들어온다.
         'options': {'expires': 60},
     },
+    'start-daily-scans': {
+        'task': 'scans.tasks.start_daily_scans',
+        # 10분마다. 정해 둔 시각에 한 번이 아니라 자주 확인하고, 오늘 할 점검이 남았을 때만 시작한다(이유는 scans/daily.py).
+        'schedule': 10 * 60.0,
+        'options': {'expires': 10 * 60},
+    },
     'cleanup-orphans': {
         'task': 'scans.tasks.cleanup_orphans',
         # 하루에 한 번. 지운 점검이 남긴 파일과 발견이라 늦게 치워도 된다.

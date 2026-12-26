@@ -1,6 +1,4 @@
-import logging
-
-from django.db import IntegrityError, transaction
+from django.db import transaction
 from django.db.models import Count, Q, Sum
 from django.shortcuts import get_object_or_404
 from rest_framework import status
@@ -12,9 +10,7 @@ from projects.models import Project
 from .models import ModuleRun, Scan
 from .modules import MODULES
 from .serializers import RescanSerializer, ScanDetailSerializer, ScanSummarySerializer
-from .tasks import run_scan
-
-logger = logging.getLogger(__name__)
+from .tasks import AlreadyRunning, SendFailed, create_scan, send_scan
 
 ALREADY_RUNNING = {'detail': '이미 실행 중인 점검이 있습니다. 끝나거나 취소한 뒤에 다시 실행하세요.'}
 FINISHED_RUN = (ModuleRun.Status.PASSED, ModuleRun.Status.FOUND, ModuleRun.Status.FAILED, ModuleRun.Status.CANCELLED)
@@ -57,22 +53,14 @@ class ScanListCreateApi(APIView):
                 )
 
         try:
-            # 점검과 모듈 실행들을 한 번에 저장한다. 중간에 실패하면 둘 다 저장하지 않는다(@Transactional과 같다).
-            with transaction.atomic():
-                scan = Scan.objects.create(project=project, source_scan=source_scan)
-                ModuleRun.objects.bulk_create(
-                    ModuleRun(scan=scan, target=target, module=module_key) for target, module_key in pairs
-                )
-        except IntegrityError:
-            # 위의 exists() 검사와 저장 사이에 다른 요청이 먼저 점검을 만든 경우. DB 제약이 막아 준다.
+            scan = create_scan(project, pairs, source_scan=source_scan)
+        except AlreadyRunning:
+            # 위의 exists() 검사와 저장 사이에 다른 요청이나 자동 점검이 먼저 점검을 만든 경우
             return Response(ALREADY_RUNNING, status=status.HTTP_409_CONFLICT)
 
         try:
-            run_scan.delay(scan.pk)
-        except Exception:
-            # Redis에 넣지 못하면 아무도 실행하지 않는 점검이 '대기'로 남아 다음 점검을 막는다. 만든 것을 지운다.
-            logger.exception('점검 #%s를 worker에 보내지 못함', scan.pk)
-            scan.delete()
+            send_scan(scan)
+        except SendFailed:
             return Response(
                 {'detail': '점검 실행기에 연결하지 못했습니다. redis와 worker 컨테이너가 떠 있는지 확인하세요.'},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
